@@ -10,6 +10,20 @@ The implementation contained in this crate has never been independently audited!
 
 USE AT YOUR OWN RISK!
 
+## Constant-time and memory hygiene
+
+Synced with upstream [fips204](https://github.com/integritychain/fips204) 0.5.2 (see the `0.5.0`, `0.5.1` and `0.5.2` entries of its
+CHANGELOG):
+
+- Within one attempt, key generation and signing avoid branches on secret data. The rejection
+  loops in `ExpandS` and `ML-DSA.Sign_internal` may repeat, so the number of attempts is not
+  constant. `rho` (stored in the public key) and the random number generator are not treated as
+  secret. Verification operates on public data only.
+- Signing stops after the FIPS 204 Appendix C limit of 814 attempts and returns an error, so a
+  malformed private key cannot make it loop forever. Deserializing a private key rejects `s1` or
+  `s2` coefficients outside `[−η, η]`.
+- Seeds, signing randomness and secret hash intermediates are wiped on drop (FIPS 204 §3.6.3).
+- `NTT−1` reduces its inputs, so unreduced inputs cannot overflow an `i32`.
 
 ## Examples
 
@@ -36,6 +50,24 @@ use fips204_rs::{KeyGen, MlDsa44, SerDes, Signer, Verifier};  // Could also be M
     assert!(v);
 
 ```
+
+HashML-DSA (FIPS 204 Algorithms 4 and 5) takes the message digest and the DER-encoded OID of the
+pre-hash function; the caller hashes the message. As in upstream fips204 0.5.0, this replaces the
+old `Ph` enum (breaking change in 2.0.0):
+
+```rust
+use fips204_rs::{pre_hash, MlDsa44, Signer, Verifier};
+use sha2::{Digest, Sha256};
+
+let message = b"message";
+let (pk, sk) = MlDsa44::try_keygen().unwrap();
+let digest = Sha256::digest(message);
+let sig = sk.try_hash_sign(&digest, &[], &pre_hash::SHA2_256).unwrap();
+assert!(pk.hash_verify(&digest, &sig, &[], &pre_hash::SHA2_256));
+```
+
+For a `pre_hash` OID the digest must be the full output of that function (SHAKE128 and SHAKE256
+mean 32 and 64 bytes); another DER-encoded OID takes a digest of up to 1024 bytes.
 
 ## License
 

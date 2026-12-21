@@ -20,3 +20,9 @@ jobs:
       run: cargo build --verbose
     - name: Run tests
       run: cargo test --verbose
+    # Release builds omit debug_assertions; the C2SP CCTV accumulated tests run 10 000 iterations
+    # there, and the branch-free arithmetic fixes are exercised without debug assertions
+    - name: Run tests (release)
+      run: cargo test --release --verbose
+    - name: Run tests (no default features)
+      run: cargo test --no-default-features --verbose

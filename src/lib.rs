@@ -70,7 +70,38 @@ mod types;
 
 use traits::ParameterSet;
 pub use traits::{KeyGen, SerDes, Signer, Verifier};
-use types::Ph;
+pub use types::pre_hash;
+
+/// Largest `PH(M)` accepted by HashML-DSA sign and verify. A longer digest is rejected
+/// rather than absorbed into the internal message representative.
+const MAX_PREHASH_LEN: usize = 1024;
+
+/// Checks the pre-hash inputs of HashML-DSA sign and verify (Algorithms 4 and 5). `hash_oid`
+/// must be a DER-encoded OID (tag 0x06, short-form length, content), so that 𝑀′ fixes where the
+/// OID ends and the digest begins. For an OID in [`pre_hash`], `hash` must be exactly as long as
+/// that function's output: the library does not hash, so this catches a message passed where its
+/// digest belongs. Any other OID takes a digest of up to 1024 bytes.
+fn check_pre_hash(hash: &[u8], hash_oid: &[u8]) -> Result<(), &'static str> {
+    helpers::ensure!(!hash_oid.is_empty(), "HashML-DSA.Sign: OID is empty");
+    helpers::ensure!(
+        hash_oid.len() >= 3
+            && hash_oid[0] == 0x06
+            && hash_oid[1] < 0x80
+            && usize::from(hash_oid[1]) == hash_oid.len() - 2,
+        "HashML-DSA.Sign: OID is not DER encoded"
+    );
+    helpers::ensure!(
+        hash.len() <= MAX_PREHASH_LEN,
+        "Hash of message is too long, should not be more than 1KiB"
+    );
+    if let Some(len) = pre_hash::digest_len(hash_oid) {
+        helpers::ensure!(
+            hash.len() == len,
+            "HashML-DSA.Sign: digest length does not match the OID"
+        );
+    }
+    Ok(())
+}
 
 // Applies across all security parameter sets
 pub(crate) const Q: i32 = 8_380_417; // 2^23 - 2^13 + 1 = 0x7FE001; page 15 table 1 first row
@@ -109,13 +140,9 @@ macro_rules! functionality {
         }
         fn sign_internal(
             esk: &Self::PrivateKey,
-            message: &[u8],
-            ctx: &[u8],
-            oid: &[u8],
-            phm: &[u8],
-            rnd: [u8; 32],
-            nist: bool,
-        ) -> Self::Signature {
+            mu: &[u8; 64],
+            rnd: &[u8; 32],
+        ) -> Result<Self::Signature, &'static str> {
             ml_dsa::sign_internal::<
                 { Self::CTEST },
                 { Self::K },
@@ -131,23 +158,11 @@ macro_rules! functionality {
                 Self::OMEGA,
                 Self::TAU,
                 esk,
-                message,
-                ctx,
-                oid,
-                phm,
+                mu,
                 rnd,
-                nist,
             )
         }
-        fn verify_internal(
-            epk: &Self::PublicKey,
-            m: &[u8],
-            sig: &Self::Signature,
-            ctx: &[u8],
-            oid: &[u8],
-            phm: &[u8],
-            nist: bool,
-        ) -> bool {
+        fn verify_internal(epk: &Self::PublicKey, mu: &[u8; 64], sig: &Self::Signature) -> bool {
             ml_dsa::verify_internal::<
                 { Self::CTEST },
                 { Self::K },
@@ -163,13 +178,15 @@ macro_rules! functionality {
                 Self::OMEGA,
                 Self::TAU,
                 epk,
-                m,
+                mu,
                 sig,
-                ctx,
-                oid,
-                phm,
-                nist,
             )
+        }
+        fn private_key_tr(sk: &Self::PrivateKey) -> &[u8; 64] {
+            &sk.tr
+        }
+        fn public_key_tr(pk: &Self::PublicKey) -> &[u8; 64] {
+            &pk.tr
         }
         fn expand_private(sk: &Self::PrivateKeyEncoded) -> Result<Self::PrivateKey, &'static str> {
             ml_dsa::expand_private::<{ Self::K }, { Self::L }, { Self::SK_LEN }>(Self::ETA, sk)
@@ -278,48 +295,81 @@ pub struct MlDsa<P: ParameterSet> {
     _params: core::marker::PhantomData<P>,
 }
 
-// for test
-impl<P: ParameterSet> MlDsa<P> {
-    // for test
-    #[deprecated = "Temporary function to allow application of internal nist vectors; will be removed"]
-    /// As of Oct 30 2024, the NIST test vectors are applied to the **internal** functions rather than
-    /// the external API.
-    ///
-    /// The primary difference pertains to the prepending of domain, context, OID and
-    /// hash information to the message in the `sign_finish()` and `verify_finish()` functions (follow
-    /// the last `nist=true` function argument). This is expected to change such that the full API can
-    /// be robustly tested - when this happens, this function will no longer be needed.
-    /// # Errors
-    /// Propagate errors from the `sign_finish()` function (for failing RNG).
-    pub fn _internal_sign(
-        sk: &PrivateKey<P>,
-        message: &[u8],
-        ctx: &[u8],
-        rnd: [u8; 32],
+// ----- SUPPORT FOR THE NIST ACVP INTERNAL TEST GROUPS ---
+
+/// Algorithm 7 `ML-DSA.Sign_internal(sk, 𝑀′, rnd)`: sign a caller-formatted 𝑀′.
+/// With `hedged` false, `rnd` is {0}^32 and `rng` is not used.
+///
+/// Hidden from the docs and not part of [`crate::traits::Signer`]. The NIST internal groups in
+/// `tests/nist_vectors` call this hook. `cargo test --test` does not set `cfg(test)` on this
+/// library, so the crate's tests enable the `acvp-internal` feature through a dev-dependency on
+/// the crate itself.
+///
+/// # Errors
+/// Returns an error when the random number generator fails, or after the FIPS 204 Appendix C
+/// limit of 814 rejected attempts.
+#[cfg(feature = "acvp-internal")]
+impl<P: ParameterSet> PrivateKey<P> {
+    #[deprecated = "Hook for the NIST ACVP internal test groups; do not use elsewhere"]
+    #[doc(hidden)]
+    pub fn sign_internal(
+        &self,
+        rng: &mut impl CryptoRngCore,
+        m: &[u8],
+        hedged: bool,
     ) -> Result<P::Signature, &'static str> {
-        helpers::ensure!(ctx.len() < 256, "_internal_sign: ctx too long");
-        let sig = P::sign_internal(&sk.sk, message, ctx, &[], &[], rnd, true);
-        Ok(sig)
+        // 6: µ ← H(BytesToBits(tr)||𝑀′, 64)
+        let mu = ml_dsa::mu(&[P::private_key_tr(&self.sk), m]);
+        #[allow(deprecated)]
+        self.sign_mu(rng, &mu, hedged)
     }
-    #[deprecated = "Temporary function to allow application of internal nist vectors; will be removed"]
-    #[must_use]
-    /// As of Oct 30 2024, the NIST test vectors are applied to the **internal** functions rather than
-    /// the external API.
+
+    /// Algorithm 7 from step 7 on, with the message representative µ given by the caller
+    /// (the NIST `externalMu` groups). See [`PrivateKey::sign_internal`].
     ///
-    /// The primary difference pertains to the prepending of domain, context, OID and
-    /// hash information to the message in the `sign_finish()` and `verify_finish()` functions (follow
-    /// the last `nist=true` function argument). This is expected to change such that the full API can
-    /// be robustly tested - when this happens, this function will no longer be needed.
-    pub fn _internal_verify(
-        pk: &PublicKey<P>,
-        message: &[u8],
-        sig: &P::Signature,
-        ctx: &[u8],
-    ) -> bool {
-        if ctx.len() > 255 {
-            return false;
-        };
-        P::verify_internal(&pk.pk, message, sig, ctx, &[], &[], true)
+    /// # Errors
+    /// Returns an error when the random number generator fails, or after the FIPS 204 Appendix C
+    /// limit of 814 rejected attempts.
+    #[deprecated = "Hook for the NIST ACVP internal test groups; do not use elsewhere"]
+    #[doc(hidden)]
+    pub fn sign_mu(
+        &self,
+        rng: &mut impl CryptoRngCore,
+        mu: &[u8; 64],
+        hedged: bool,
+    ) -> Result<P::Signature, &'static str> {
+        // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
+        let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
+        if hedged {
+            rng.try_fill_bytes(&mut rnd[..])
+                .map_err(|_| "ML-DSA.Sign_internal: random number generator failed")?;
+        }
+        P::sign_internal(&self.sk, mu, &rnd)
+    }
+}
+
+/// Algorithm 8 `ML-DSA.Verify_internal(pk, 𝑀′, 𝜎)`: verify a caller-formatted 𝑀′.
+///
+/// See [`PrivateKey::sign_internal`].
+#[cfg(feature = "acvp-internal")]
+impl<P: ParameterSet> PublicKey<P> {
+    #[deprecated = "Hook for the NIST ACVP internal test groups; do not use elsewhere"]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn verify_internal(&self, m: &[u8], sig: &P::Signature) -> bool {
+        // 7: µ ← H(BytesToBits(tr)||𝑀′, 64)
+        let mu = ml_dsa::mu(&[P::public_key_tr(&self.pk), m]);
+        #[allow(deprecated)]
+        self.verify_mu(&mu, sig)
+    }
+
+    /// Algorithm 8 from step 8 on, with the message representative µ given by the caller
+    /// (the NIST `externalMu` groups). See [`PrivateKey::sign_internal`].
+    #[deprecated = "Hook for the NIST ACVP internal test groups; do not use elsewhere"]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn verify_mu(&self, mu: &[u8; 64], sig: &P::Signature) -> bool {
+        P::verify_internal(&self.pk, mu, sig)
     }
 }
 
@@ -363,16 +413,25 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         // 6: if rnd = NULL then
         // 7:   return ⊥    ▷ return an error indication if random bit generation failed
         // 8: end if
-        let mut rnd = [0u8; 32];
-        rng.try_fill_bytes(&mut rnd)
+        // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
+        let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
+        rng.try_fill_bytes(&mut rnd[..])
             .map_err(|_| "ML-DSA.Sign: random number generator failed")?;
 
         // 9:  (blank line in spec)
 
-        // Note: step 10 is done within sign_internal() and 'below'
         // 10: 𝑀 ′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
+        // Note: step 6 of sign_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
+        let mu = ml_dsa::mu(&[
+            P::private_key_tr(&self.sk),
+            &[0u8],
+            &[ctx.len().to_le_bytes()[0]],
+            ctx,
+            message,
+        ]);
+
         // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, message, ctx, &[], &[], rnd, false);
+        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
 
         // 12: return 𝜎
         Ok(sig)
@@ -381,14 +440,16 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
     fn try_hash_sign_with_rng(
         &self,
         rng: &mut impl CryptoRngCore,
-        message: &[u8],
+        hash: &[u8],
         ctx: &[u8],
-        ph: &Ph,
+        hash_oid: &[u8],
     ) -> Result<Self::Signature, &'static str> {
         // 1: if |ctx| > 255 then
         // 2:   return ⊥    ▷ return an error indication if the context string is too long
         // 3: end if
-        helpers::ensure!(ctx.len() < 256, "ML-DSA.HashSign: ctx too long");
+        helpers::ensure!(ctx.len() < 256, "HashML-DSA.Sign: ctx too long");
+        // The OID must be DER, and the digest must fit it. Checked before drawing randomness.
+        check_pre_hash(hash, hash_oid)?;
 
         // 4:  (blank line in spec)
 
@@ -396,20 +457,27 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         // 6: if rnd = NULL then
         // 7:   return ⊥    ▷ return an error indication if random bit generation failed
         // 8: end if
-        let mut rnd = [0u8; 32];
-        rng.try_fill_bytes(&mut rnd)
-            .map_err(|_| "ML-DSA.HashSign: random number generator failed")?;
+        // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
+        let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
+        rng.try_fill_bytes(&mut rnd[..])
+            .map_err(|_| "HashML-DSA.Sign: random number generator failed")?;
 
         // 9:  (blank line in spec)
+        // steps 10-22 are performed outside of this module
 
-        // Note: steps 10-22 are performed within `hash_message()` below
-        let mut phm = [0u8; 64]; // hashers don't all play well with each other
-        let (oid, phm_len) = hashing::hash_message(message, ph, &mut phm);
-
-        // Note: step 23 is performed within `sign_internal()` and below.
         // 23: 𝑀 ′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀 )
+        // Note: step 6 of sign_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
+        let mu = ml_dsa::mu(&[
+            P::private_key_tr(&self.sk),
+            &[1u8],
+            &[ctx.len().to_le_bytes()[0]],
+            ctx,
+            hash_oid,
+            hash,
+        ]);
+
         // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, message, ctx, &oid, &phm[0..phm_len], rnd, false);
+        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
 
         // 25: return 𝜎
         Ok(sig)
@@ -435,29 +503,47 @@ impl<P: ParameterSet> Verifier for PublicKey<P> {
 
         // 4:  (blank line in spec)
 
-        // Note: step 5 is performed within `verify_internal()` and below.
         // 5: 𝑀′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|ctx|, 1) ∥ ctx) ∥ 𝑀
+        // Note: step 7 of verify_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
+        let mu = ml_dsa::mu(&[
+            P::public_key_tr(&self.pk),
+            &[0u8],
+            &[ctx.len().to_le_bytes()[0]],
+            ctx,
+            message,
+        ]);
+
         // 6: return ML-DSA.Verify_internal(pk, 𝑀′, 𝜎)
-        P::verify_internal(&self.pk, message, signature, ctx, &[], &[], false)
+        P::verify_internal(&self.pk, &mu, signature)
     }
-    fn hash_verify(&self, message: &[u8], sig: &Self::Signature, ctx: &[u8], ph: &Ph) -> bool {
+    fn hash_verify(&self, hash: &[u8], sig: &Self::Signature, ctx: &[u8], hash_oid: &[u8]) -> bool {
         // 1: if |ctx| > 255 then
         // 2:   return false    ▷ return an error indication if the context string is too long
         // 3: end if
         if ctx.len() > 255 {
             return false;
         }
+        // Same checks as HashML-DSA.Sign: a DER OID, and a digest that fits it.
+        if check_pre_hash(hash, hash_oid).is_err() {
+            return false;
+        }
 
         // 4:  (blank line in spec)
+        // steps 5-18 are performed outside of this module.
 
-        // Note: steps 5-17 are performed within `hash_message()` below
-        let mut phm = [0u8; 64]; // hashers don't all play well with each other
-        let (oid, phm_len) = hashing::hash_message(message, ph, &mut phm);
-
-        // Note: step 18 is performed within `verify_internal()` and below.
         // 18: 𝑀′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|ctx|, 1) ∥ ctx ∥ OID ∥ PH𝑀)
-        // 19: return ML-DSA.Verify_internal(pk, 𝑀′, 𝜎)
-        P::verify_internal(&self.pk, message, sig, ctx, &oid, &phm[0..phm_len], false)
+        // Note: step 7 of verify_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
+        let mu = ml_dsa::mu(&[
+            P::public_key_tr(&self.pk),
+            &[1u8],
+            &[ctx.len().to_le_bytes()[0]],
+            ctx,
+            hash_oid,
+            hash,
+        ]);
+
+        // 19: return ML-DSA.Verify_internal(𝑝𝑘, 𝑀′ , 𝜎)
+        P::verify_internal(&self.pk, &mu, sig)
     }
 }
 
@@ -515,152 +601,110 @@ pub type MlDsa65 = MlDsa<MlDsa65ParameterSet>;
 pub type MlDsa87 = MlDsa<MlDsa87ParameterSet>;
 
 //----------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pre_hash::{SHA2_256, SHA2_512, SHAKE_128};
     use rand_chacha::rand_core::SeedableRng;
+    use sha2::{Digest, Sha256, Sha512};
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    use sha3::Shake128;
 
-    #[test]
-    fn ml_dsa_44_smoke_test() {
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(123);
-        let message1 = [0u8, 1, 2, 3, 4, 5, 6, 7];
-        let message2 = [7u8, 7, 7, 7, 7, 7, 7, 7];
-
-        for _i in 0..32 {
-            let (pk, sk) = MlDsa44::try_keygen_with_rng(&mut rng).unwrap();
-            let sig = sk.try_sign_with_rng(&mut rng, &message1, &[]).unwrap();
-            assert!(pk.verify(&message1, &sig, &[]));
-            assert!(!pk.verify(&message2, &sig, &[]));
-            for ph in [Ph::SHA256, Ph::SHA512, Ph::SHAKE128] {
-                let sig = sk
-                    .try_hash_sign_with_rng(&mut rng, &message1, &[], &ph)
-                    .unwrap();
-                let v = pk.hash_verify(&message1, &sig, &[], &ph);
-                assert!(v);
-            }
-            assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
+    // The caller hashes the message; the library only signs the digest and OID
+    fn digest(message: &[u8], hash_oid: &[u8], hash: &mut [u8; 64]) -> Result<usize, &'static str> {
+        if *hash_oid == SHA2_256 {
+            let mut hasher = Sha256::new();
+            Digest::update(&mut hasher, message);
+            hash[0..32].copy_from_slice(&hasher.finalize());
+            Ok(32)
+        } else if *hash_oid == SHA2_512 {
+            let mut hasher = Sha512::new();
+            Digest::update(&mut hasher, message);
+            hash.copy_from_slice(&hasher.finalize());
+            Ok(64)
+        } else if *hash_oid == SHAKE_128 {
+            let mut hasher = Shake128::default();
+            hasher.update(message);
+            let mut reader = hasher.finalize_xof();
+            reader.read(&mut hash[0..32]);
+            Ok(32)
+        } else {
+            Err("Did not recognize hash_oid")
         }
-
-        let (pk, sk) = MlDsa44::try_keygen().unwrap();
-        let sig = sk.try_sign(&message1, &[]).unwrap();
-        assert!(pk.verify(&message1, &sig, &[]));
-        assert!(!pk.verify(&message2, &sig, &[]));
-        assert!(!pk.verify(&message1, &sig, &[0u8; 257]));
-        assert!(sk.try_sign(&message1, &[0u8; 257]).is_err());
-
-        for ph in [Ph::SHA256, Ph::SHA512, Ph::SHAKE128] {
-            let sig = sk.try_hash_sign(&message1, &[], &ph).unwrap();
-            let v = pk.hash_verify(&message1, &sig, &[], &ph);
-            assert!(v);
-        }
-        assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
-
-        let (pk, sk) = MlDsa44::keygen_from_seed(&[0x11u8; 32]);
-        let sig = sk.try_sign_with_seed(&[12u8; 32], &message1, &[]).unwrap();
-        assert!(pk.verify(&message1, &sig, &[]));
-        let sig = sk
-            .try_hash_sign_with_seed(&[34u8; 32], &message1, &[], &Ph::SHA256)
-            .unwrap();
-        assert!(pk.hash_verify(&message1, &sig, &[], &Ph::SHA256));
-
-        let pk_bytes = pk.into_bytes();
-        assert!(pk_bytes.len() == 1312);
-        assert_eq!(pk_bytes[0], 197);
     }
 
-    #[test]
-    fn ml_dsa_65_smoke_test() {
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(123);
-        let message1 = [0u8, 1, 2, 3, 4, 5, 6, 7];
-        let message2 = [7u8, 7, 7, 7, 7, 7, 7, 7];
+    macro_rules! smoke_test {
+        ($name:ident, $ml_dsa:ty, $pk_len:expr, $first_byte:expr) => {
+            #[test]
+            fn $name() {
+                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(123);
+                let message1 = [0u8, 1, 2, 3, 4, 5, 6, 7];
+                let message2 = [7u8, 7, 7, 7, 7, 7, 7, 7];
 
-        for _i in 0..32 {
-            let (pk, sk) = MlDsa65::try_keygen_with_rng(&mut rng).unwrap();
-            let sig = sk.try_sign_with_rng(&mut rng, &message1, &[]).unwrap();
-            assert!(pk.verify(&message1, &sig, &[]));
-            assert!(!pk.verify(&message2, &sig, &[]));
-            for ph in [Ph::SHA256, Ph::SHA512, Ph::SHAKE128] {
+                for _i in 0..32 {
+                    let (pk, sk) = <$ml_dsa>::try_keygen_with_rng(&mut rng).unwrap();
+                    let sig = sk.try_sign_with_rng(&mut rng, &message1, &[]).unwrap();
+                    assert!(pk.verify(&message1, &sig, &[]));
+                    assert!(!pk.verify(&message2, &sig, &[]));
+                    for ph in [SHA2_256, SHA2_512, SHAKE_128] {
+                        let mut hash = [0u8; 64];
+                        let hashlen = digest(&message1, &ph, &mut hash).unwrap();
+                        let sig = sk
+                            .try_hash_sign_with_rng(&mut rng, &hash[0..hashlen], &[], &ph)
+                            .unwrap();
+                        let v = pk.hash_verify(&hash[0..hashlen], &sig, &[], &ph);
+                        assert!(v);
+                    }
+                    assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
+                }
+
+                // try_keygen / try_sign / try_hash_sign need the OS RNG
+                #[cfg(feature = "default-rng")]
+                {
+                    let (pk, sk) = <$ml_dsa>::try_keygen().unwrap();
+                    let sig = sk.try_sign(&message1, &[]).unwrap();
+                    assert!(pk.verify(&message1, &sig, &[]));
+                    assert!(!pk.verify(&message2, &sig, &[]));
+                    assert!(!pk.verify(&message1, &sig, &[0u8; 257]));
+                    assert!(sk.try_sign(&message1, &[0u8; 257]).is_err());
+
+                    for ph in [SHA2_256, SHA2_512, SHAKE_128] {
+                        let mut hash = [0u8; 64];
+                        let hashlen = digest(&message1, &ph, &mut hash).unwrap();
+                        let sig = sk.try_hash_sign(&hash[0..hashlen], &[], &ph).unwrap();
+                        let v = pk.hash_verify(&hash[0..hashlen], &sig, &[], &ph);
+                        assert!(v);
+                        assert!(sk.try_hash_sign(&hash[0..hashlen], &[], &[]).is_err());
+                        assert!(!pk.hash_verify(&hash[0..hashlen], &sig, &[], &[]));
+                        // a message where its digest belongs is caught for the known OIDs
+                        assert!(sk.try_hash_sign(&message1, &[], &ph).is_err());
+                        assert!(!pk.hash_verify(&message1, &sig, &[], &ph));
+                    }
+                    let too_long = [0u8; MAX_PREHASH_LEN + 1];
+                    assert!(sk.try_hash_sign(&too_long, &[], &SHA2_256).is_err());
+                    assert!(!pk.hash_verify(&too_long, &sig, &[], &SHA2_256));
+                    assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
+                }
+
+                let (pk, sk) = <$ml_dsa>::keygen_from_seed(&[0x11u8; 32]);
+                let sig = sk.try_sign_with_seed(&[12u8; 32], &message1, &[]).unwrap();
+                assert!(pk.verify(&message1, &sig, &[]));
+                let mut hash = [0u8; 64];
+                let hashlen = digest(&message1, &SHA2_256, &mut hash).unwrap();
                 let sig = sk
-                    .try_hash_sign_with_rng(&mut rng, &message1, &[], &ph)
+                    .try_hash_sign_with_seed(&[34u8; 32], &hash[0..hashlen], &[], &SHA2_256)
                     .unwrap();
-                let v = pk.hash_verify(&message1, &sig, &[], &ph);
-                assert!(v);
+                assert!(pk.hash_verify(&hash[0..hashlen], &sig, &[], &SHA2_256));
+
+                let pk_bytes = pk.into_bytes();
+                assert!(pk_bytes.len() == $pk_len);
+                assert_eq!(pk_bytes[0], $first_byte);
             }
-            assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
-        }
-
-        let (pk, sk) = MlDsa65::try_keygen().unwrap();
-        let sig = sk.try_sign(&message1, &[]).unwrap();
-        assert!(pk.verify(&message1, &sig, &[]));
-        assert!(!pk.verify(&message2, &sig, &[]));
-        assert!(!pk.verify(&message1, &sig, &[0u8; 257]));
-        assert!(sk.try_sign(&message1, &[0u8; 257]).is_err());
-
-        for ph in [Ph::SHA256, Ph::SHA512, Ph::SHAKE128] {
-            let sig = sk.try_hash_sign(&message1, &[], &ph).unwrap();
-            let v = pk.hash_verify(&message1, &sig, &[], &ph);
-            assert!(v);
-        }
-        assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
-
-        let (pk, sk) = MlDsa65::keygen_from_seed(&[0x11u8; 32]);
-        let sig = sk.try_sign_with_seed(&[12u8; 32], &message1, &[]).unwrap();
-        assert!(pk.verify(&message1, &sig, &[]));
-        let sig = sk
-            .try_hash_sign_with_seed(&[34u8; 32], &message1, &[], &Ph::SHA256)
-            .unwrap();
-        assert!(pk.hash_verify(&message1, &sig, &[], &Ph::SHA256));
-
-        let pk_bytes = pk.into_bytes();
-        assert!(pk_bytes.len() == 1952);
-        assert_eq!(pk_bytes[0], 177);
+        };
     }
 
-    #[test]
-    fn ml_dsa_87_smoke_test() {
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(123);
-        let message1 = [0u8, 1, 2, 3, 4, 5, 6, 7];
-        let message2 = [7u8, 7, 7, 7, 7, 7, 7, 7];
-
-        for _i in 0..32 {
-            let (pk, sk) = MlDsa87::try_keygen_with_rng(&mut rng).unwrap();
-            let sig = sk.try_sign_with_rng(&mut rng, &message1, &[]).unwrap();
-            assert!(pk.verify(&message1, &sig, &[]));
-            assert!(!pk.verify(&message2, &sig, &[]));
-            for ph in [Ph::SHA256, Ph::SHA512, Ph::SHAKE128] {
-                let sig = sk
-                    .try_hash_sign_with_rng(&mut rng, &message1, &[], &ph)
-                    .unwrap();
-                let v = pk.hash_verify(&message1, &sig, &[], &ph);
-                assert!(v);
-            }
-            assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
-        }
-
-        let (pk, sk) = MlDsa87::try_keygen().unwrap();
-        let sig = sk.try_sign(&message1, &[]).unwrap();
-        assert!(pk.verify(&message1, &sig, &[]));
-        assert!(!pk.verify(&message2, &sig, &[]));
-        assert!(!pk.verify(&message1, &sig, &[0u8; 257]));
-        assert!(sk.try_sign(&message1, &[0u8; 257]).is_err());
-
-        for ph in [Ph::SHA256, Ph::SHA512, Ph::SHAKE128] {
-            let sig = sk.try_hash_sign(&message1, &[], &ph).unwrap();
-            let v = pk.hash_verify(&message1, &sig, &[], &ph);
-            assert!(v);
-        }
-        assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
-
-        let (pk, sk) = MlDsa87::keygen_from_seed(&[0x11u8; 32]);
-        let sig = sk.try_sign_with_seed(&[12u8; 32], &message1, &[]).unwrap();
-        assert!(pk.verify(&message1, &sig, &[]));
-        let sig = sk
-            .try_hash_sign_with_seed(&[34u8; 32], &message1, &[], &Ph::SHA256)
-            .unwrap();
-        assert!(pk.hash_verify(&message1, &sig, &[], &Ph::SHA256));
-
-        let pk_bytes = pk.into_bytes();
-        assert!(pk_bytes.len() == 2592);
-        assert_eq!(pk_bytes[0], 16);
-    }
+    smoke_test!(ml_dsa_44_smoke_test, MlDsa44, 1312, 197);
+    smoke_test!(ml_dsa_65_smoke_test, MlDsa65, 1952, 177);
+    smoke_test!(ml_dsa_87_smoke_test, MlDsa87, 2592, 16);
 }

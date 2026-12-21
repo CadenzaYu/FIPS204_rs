@@ -1,9 +1,9 @@
 use crate::helpers;
-use crate::types::Ph;
 use crate::Q;
 #[cfg(feature = "default-rng")]
 use rand_core::OsRng;
-use rand_core::{CryptoRng, CryptoRngCore, RngCore}; // Import Vec from alloc
+use rand_core::{CryptoRng, CryptoRngCore, RngCore};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// The `KeyGen` trait is defined to allow trait objects for keygen.
 pub trait KeyGen {
@@ -16,10 +16,10 @@ pub trait KeyGen {
     type PrivateKey;
 
     /// Generates a public and private key pair specific to this security parameter set.
-    /// This function utilizes the **provided** random number generator. This function operates
-    /// in constant-time relative to secret data (which specifically excludes the provided random
-    /// number generator internals, the `rho` value stored in the public key, and the hash-derived
-    /// `rho_prime` values that are rejection-sampled/expanded into the internal `s_1` and `s_2` values).
+    /// This function utilizes the **provided** random number generator. Within one attempt,
+    /// key generation avoids branches on secret data. Sampling `s_1` and `s_2` in FIPS 204
+    /// `ExpandS` (Algorithm 33) may repeat. The provided random number generator and `rho`
+    /// (stored in the public key) are not treated as secret.
     ///
     /// # Errors
     /// Returns an error when the random number generator fails.
@@ -27,21 +27,23 @@ pub trait KeyGen {
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Self::PublicKey, Self::PrivateKey), &'static str>;
     /// Generates a public and private key pair specific to this security parameter set.
-    /// This function utilizes the **OS default** random number generator. This function operates
-    /// in constant-time relative to secret data (which specifically excludes the OS random
-    /// number generator internals, the `rho` value stored in the public key, and the hash-derived
-    /// `rho_prime` values that are rejection-sampled/expanded into the internal `s_1` and `s_2` values).
+    /// This function utilizes the **OS default** random number generator. Within one attempt,
+    /// key generation avoids branches on secret data. Sampling `s_1` and `s_2` in FIPS 204
+    /// `ExpandS` (Algorithm 33) may repeat. The OS random number generator and `rho` (stored
+    /// in the public key) are not treated as secret.
     ///
     /// # Errors
     /// Returns an error when the random number generator fails.
+    #[cfg(feature = "default-rng")]
     fn try_keygen() -> Result<(Self::PublicKey, Self::PrivateKey), &'static str> {
         Self::try_keygen_with_rng(&mut OsRng)
     }
     /// Generates an public and private key key pair specific to this security parameter set
     /// based on a provided seed. <br>
-    /// This function operates in constant-time relative to secret data (which specifically excludes
-    /// the the `rho` value stored in the public key and the hash-derived `rho_prime` values that are
-    /// rejection-sampled/expanded into the internal `s_1` and `s_2` values).
+    /// Within one attempt, key generation avoids branches on secret data. Sampling `s_1` and
+    /// `s_2` in FIPS 204 `ExpandS` (Algorithm 33) may repeat. `rho`, stored in the public key,
+    /// is not treated as secret.
+    #[must_use]
     fn keygen_from_seed(xi: &[u8; 32]) -> (Self::PublicKey, Self::PrivateKey);
 }
 
@@ -54,14 +56,15 @@ pub trait Signer {
 
     /// Attempt to sign the given message, returning a digital signature on success, or an error if
     /// something went wrong. This function utilizes the **OS default** random number generator.
-    /// This function operates in constant-time relative to secret data (which specifically excludes
-    /// the OS default random number generator internals, the `rho` value this is stored in the public
-    /// key, the hash-derived `rho_prime` values that are rejection-sampled/expanded into the internal
-    /// `s_1` and `s_2` values, and the main signing rejection loop as noted in section 5.5 of
-    /// <https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf>).
+    /// Within one attempt, signing avoids branches on secret data. The rejection loop in
+    /// FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the number of attempts is
+    /// not constant. The OS random number generator and `rho` (stored in the public key) are
+    /// not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes; propagates internal errors.
+    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes,
+    /// or when signing exceeds the FIPS 204 Appendix C limit of 814 attempts, which only a malformed
+    /// private key reaches; propagates internal errors.
     ///
     #[cfg(feature = "default-rng")]
     fn try_sign(&self, message: &[u8], ctx: &[u8]) -> Result<Self::Signature, &'static str> {
@@ -69,14 +72,15 @@ pub trait Signer {
     }
     /// Attempt to sign the given message, returning a digital signature on success, or an error if
     /// something went wrong. This function utilizes the **provided** random number generator.
-    /// This function operates in constant-time relative to secret data (which specifically excludes
-    /// the provided random number generator internals, the `rho` value (also) stored in the public
-    /// key, the hash-derived `rho_prime` value that is rejection-sampled/expanded into the internal
-    /// `s_1` and `s_2` values, and the main signing rejection loop as noted in section 5.5 of
-    /// <https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf>.
+    /// Within one attempt, signing avoids branches on secret data. The rejection loop in
+    /// FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the number of attempts is
+    /// not constant. The provided random number generator and `rho` (stored in the public key)
+    /// are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes; propagates internal errors.
+    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes,
+    /// or when signing exceeds the FIPS 204 Appendix C limit of 814 attempts, which only a malformed
+    /// private key reaches; propagates internal errors.
     fn try_sign_with_rng(
         &self,
         rng: &mut impl CryptoRngCore,
@@ -85,14 +89,14 @@ pub trait Signer {
     ) -> Result<Self::Signature, &'static str>;
     /// Attempt to sign the given message, returning a digital signature on success, or an error if
     /// something went wrong. This function utilizes the **provided seed to support (less common)
-    /// deterministic signatures**. This function operates in constant-time relative to secret data
-    /// (which specifically excludes the `rho` value stored in the public key, the hash-derived
-    /// `rho_prime` value that is rejection-sampled/expanded into the internal `s_1` and `s_2` values,
-    /// and the main signing rejection loop as noted in section 5.5 of
-    /// <https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf>.
+    /// deterministic signatures**. Within one attempt, signing avoids branches on secret data.
+    /// The rejection loop in FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the
+    /// number of attempts is not constant. `rho`, stored in the public key, is not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the `ctx` is longer than 255 bytes; propagates internal errors.
+    /// Returns an error when the `ctx` is longer than 255 bytes, or when signing exceeds the
+    /// FIPS 204 Appendix C limit of 814 attempts, which only a malformed private key reaches;
+    /// propagates internal errors.
     fn try_sign_with_seed(
         &self,
         seed: &[u8; 32],
@@ -101,68 +105,80 @@ pub trait Signer {
     ) -> Result<Self::Signature, &'static str> {
         self.try_sign_with_rng(&mut DummyRng { data: *seed }, message, ctx)
     }
-    /// Attempt to sign the hash of the given message, returning a digital signature on success,
-    /// or an error if something went wrong. This function utilizes the **default OS** random number
-    /// generator and allows for several hash algorithms. This function operates in constant-time
-    /// relative to secret data (which specifically excludes the provided random number generator
-    /// internals, the `rho` value (also) stored in the public key, the hash-derived `rho_prime`
-    /// value that is rejection-sampled/expanded into the internal `s_1` and `s_2` values, and the
-    /// main signing rejection loop as noted in section 5.5 of
-    /// <https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf>.
+    /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
+    /// error if something went wrong. `hash` is `PH(M)` and `hash_oid` is the DER encoding of that
+    /// pre-hash, including the tag and length. [`crate::pre_hash`] provides the NIST CSOR encodings,
+    /// and for those `hash` must be the whole digest. This function does not hash `hash` again.
+    /// It utilizes the **default OS** random number generator. Within one attempt, signing avoids
+    /// branches on secret data. The rejection loop in FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`,
+    /// may repeat, so the number of attempts is not constant. The OS random number generator and
+    /// `rho` (stored in the public key) are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes; propagates internal errors.
+    /// Returns an error when the random number generator fails, the `ctx` is longer than 255 bytes,
+    /// `hash_oid` is not a DER-encoded OID, `hash` is not the output length of a [`crate::pre_hash`]
+    /// OID or is longer than 1024 bytes, or signing exceeds its attempt limit; propagates internal
+    /// errors.
     #[cfg(feature = "default-rng")]
     fn try_hash_sign(
         &self,
-        message: &[u8],
+        hash: &[u8],
         ctx: &[u8],
-        ph: &Ph,
+        hash_oid: &[u8],
     ) -> Result<Self::Signature, &'static str> {
-        self.try_hash_sign_with_rng(&mut OsRng, message, ctx, ph)
+        self.try_hash_sign_with_rng(&mut OsRng, hash, ctx, hash_oid)
     }
-    /// Attempt to sign the hash of the given message, returning a digital signature on success,
-    /// or an error if something went wrong. This function utilizes the **provided** random number
-    /// generator and allows for several hash algorithms. This function operates in constant-time
-    /// relative to secret data (which specifically excludes the provided random number generator
-    /// internals, the `rho` value (also) stored in the public key, the hash-derived `rho_prime`
-    /// value that is rejection-sampled/expanded into the internal `s_1` and `s_2` values, and the
-    /// main signing rejection loop as noted in section 5.5 of
-    /// <https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf>.
+    /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
+    /// error if something went wrong. `hash` is `PH(M)` and `hash_oid` is the DER encoding of that
+    /// pre-hash, including the tag and length. [`crate::pre_hash`] provides the NIST CSOR encodings,
+    /// and for those `hash` must be the whole digest. This function does not hash `hash` again.
+    /// It utilizes the **provided** random number generator. Within one attempt, signing avoids
+    /// branches on secret data. The rejection loop in FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`,
+    /// may repeat, so the number of attempts is not constant. The provided random number generator
+    /// and `rho` (stored in the public key) are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes; propagates internal errors.
+    /// Returns an error when the random number generator fails, the `ctx` is longer than 255 bytes,
+    /// `hash_oid` is not a DER-encoded OID, `hash` is not the output length of a [`crate::pre_hash`]
+    /// OID or is longer than 1024 bytes, or signing exceeds its attempt limit; propagates internal
+    /// errors.
     fn try_hash_sign_with_rng(
         &self,
         rng: &mut impl CryptoRngCore,
-        message: &[u8],
+        hash: &[u8],
         ctx: &[u8],
-        ph: &Ph,
+        hash_oid: &[u8],
     ) -> Result<Self::Signature, &'static str>;
-    /// Attempt to sign the hash of the given message, returning a digital signature on success,
-    /// something went wrong. This function utilizes the **provided seed to support (less common)
-    /// deterministic signatures**. This function operates in constant-time relative to secret data
-    /// (which specifically excludes the `rho` value stored in the public key, the hash-derived
-    /// `rho_prime` value that is rejection-sampled/expanded into the internal `s_1` and `s_2` values,
-    /// and the main signing rejection loop as noted in section 5.5 of
-    /// <https://pq-crystals.org/dilithium/data/dilithium-specification-round3-20210208.pdf>.
+    /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
+    /// error if something went wrong. `hash` is `PH(M)` and `hash_oid` is the DER encoding of that
+    /// pre-hash, including the tag and length. [`crate::pre_hash`] provides the NIST CSOR encodings,
+    /// and for those `hash` must be the whole digest. This function does not hash `hash` again.
+    /// It utilizes the **provided seed to support (less common) deterministic signatures**.
+    /// Within one attempt, signing avoids branches on secret data. The rejection loop in FIPS 204
+    /// Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the number of attempts is not constant.
+    /// `rho`, stored in the public key, is not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the `ctx` is longer than 255 bytes; propagates internal errors.
+    /// Returns an error when the `ctx` is longer than 255 bytes, `hash_oid` is not a DER-encoded OID,
+    /// `hash` is not the output length of a [`crate::pre_hash`] OID or is longer than 1024 bytes, or
+    /// signing exceeds its attempt limit; propagates internal errors.
     fn try_hash_sign_with_seed(
         &self,
         seed: &[u8; 32],
-        message: &[u8],
+        hash: &[u8],
         ctx: &[u8],
-        ph: &Ph,
+        hash_oid: &[u8],
     ) -> Result<Self::Signature, &'static str> {
-        self.try_hash_sign_with_rng(&mut DummyRng { data: *seed }, message, ctx, ph)
+        self.try_hash_sign_with_rng(&mut DummyRng { data: *seed }, hash, ctx, hash_oid)
     }
     /// Retrieves the public key associated with this private/secret key
+    #[must_use]
     fn get_public_key(&self) -> Self::PublicKey;
 }
 
 // This is for the deterministic signing functions; will be refactored more nicely
+// It holds a copy of the signing seed rnd, so it wipes itself on drop (FIPS 204 §3.6.3).
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct DummyRng {
     data: [u8; 32],
 }
@@ -195,29 +211,47 @@ pub trait Verifier {
     type Signature;
 
     /// Verifies a digital signature on a message with respect to a `PublicKey`. As this function
-    /// operates on purely public data, it need/does not provide constant-time assurances.
+    /// operates on purely public data, it does not provide constant-time assurances.
+    #[must_use]
     fn verify(&self, message: &[u8], signature: &Self::Signature, ctx: &[u8]) -> bool;
 
-    /// Verifies a digital signature on the hash of a message with respect to a `PublicKey`. As this
-    /// function operates on purely public data, it need/does not provide constant-time assurances.
-    fn hash_verify(&self, message: &[u8], sig: &Self::Signature, ctx: &[u8], ph: &Ph) -> bool;
+    /// Verifies a HashML-DSA signature over a precomputed digest. `hash` is `PH(M)` and `hash_oid`
+    /// is the DER encoding of that pre-hash, including the tag and length; see [`crate::pre_hash`].
+    /// The caller must supply the same digest and OID that were signed. As this function operates on
+    /// purely public data, it does not provide constant-time assurances. Returns `false` when `ctx`
+    /// is longer than 255 bytes, `hash_oid` is not a DER-encoded OID, `hash` is not the output length
+    /// of a [`crate::pre_hash`] OID or is longer than 1024 bytes, or the signature does not verify.
+    #[must_use]
+    fn hash_verify(
+        &self,
+        hash: &[u8],
+        signature: &Self::Signature,
+        ctx: &[u8],
+        hash_oid: &[u8],
+    ) -> bool;
 }
 
 /// The `SerDes` trait provides for validated serialization and deserialization of fixed- and correctly-size elements.
 ///
-/// Note that FIPS 204 currently states that outside of exact length checks "ML-DSA is not designed to require any
-/// additional public-key validity checks" (perhaps "...designed not to require..." would be better). Nonetheless, a
-/// `Result()` is returned during all deserialization operations to preserve the ability to add future checks (and for
-/// symmetry across structures). Note that for the current implementation, both of the private and public key
-/// deserialization routines invoke an internal decode that catches over-sized coefficients (for early detection).
+/// Note that FIPS 204 (section 3.6.2) specifies only exact length checks for the public key and signature, which the
+/// fixed-size byte arrays enforce. Nonetheless, a `Result()` is returned during all deserialization operations to
+/// preserve the ability to add future checks (and for symmetry across structures). Private key deserialization also
+/// rejects a key whose `s1` or `s2` has a coefficient outside `[−η, η]`, which a malformed key can encode
+/// (FIPS 204 section 7.2). Public key deserialization catches over-sized coefficients (for early detection).
 pub trait SerDes {
     /// The fixed-size byte array to be serialized or deserialized
     type ByteArray;
 
     /// Produces a byte array of fixed-size specific to the struct being serialized.
+    ///
+    /// Encoding undoes the cached transform. Encode a key once when the bytes are
+    /// needed, and verify from the `PublicKey` rather than serializing it on each verify.
     fn into_bytes(self) -> Self::ByteArray;
 
-    /// Consumes a byte array of fixed-size specific to the struct being deserialized; performs validation
+    /// Consumes a byte array of fixed-size specific to the struct being deserialized; performs validation.
+    ///
+    /// # Errors
+    /// Returns an error on malformed input.
     fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, &'static str>
     where
         Self: Sized;
@@ -284,44 +318,43 @@ pub trait ParameterSet {
     ///             private key, `sk ∈ B^{32+32+64+32·((ℓ+k)·bitlen(2·η)+d·k)}`
     ///
     fn key_gen_internal(xi: &[u8; 32]) -> (Self::PublicKey, Self::PrivateKey);
-    /// # Algorithm 7: ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑) on page 25.
-    /// Deterministic algorithm to generate a signature for a formatted message 𝑀 ′.
+    /// # Algorithm 7: ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑) on page 25, from step 7 on.
+    /// Deterministic algorithm to generate a signature for a formatted message 𝑀 ′, given its
+    /// message representative `mu = H(BytesToBits(tr)||M', 64)`.
     ///
-    /// **Input**:  Private key 𝑠𝑘 ∈ 𝔹^{32+32+64+32⋅((ℓ+𝑘)⋅bitlen(2𝜂)+𝑑𝑘)},
-    ///             formatted message 𝑀′ ∈ {0, 1}∗, and
+    /// **Input**:  Private key 𝑠𝑘, message representative `mu`, and
     ///             per message randomness or dummy variable rnd ∈ 𝔹^{32}. <br>
     /// **Output**: Signature 𝜎 ∈ 𝔹^{𝜆/4+ℓ⋅32⋅(1+bitlen(𝛾1−1))+𝜔+𝑘}.
-    // Note the M' is assembled here from provided elements, rather than by caller.
+    ///
+    /// # Errors
+    /// Returns an error after the FIPS 204 Appendix C limit of 814 rejected attempts.
+    // Note the caller assembles M' and passes the message representative µ,
+    // so that pure, pre-hash, internal and external-µ signing all share this function.
     // Further, a deserialized private key struct has a variety of pre-computed
     // elements ready-to-go.
     fn sign_internal(
         esk: &Self::PrivateKey,
-        message: &[u8],
-        ctx: &[u8],
-        oid: &[u8],
-        phm: &[u8],
-        rnd: [u8; 32],
-        nist: bool,
-    ) -> Self::Signature;
-    /// # Algorithm 8: ML-DSA.Verify_internal(𝑝𝑘, 𝑀′, 𝜎) on page 27.
-    /// Internal function to verify a signature 𝜎 for a formatted message 𝑀′.
+        mu: &[u8; 64],
+        rnd: &[u8; 32],
+    ) -> Result<Self::Signature, &'static str>;
+    /// # Algorithm 8: ML-DSA.Verify_internal(𝑝𝑘, 𝑀′, 𝜎) on page 27, from step 8 on.
+    /// Internal function to verify a signature 𝜎 for a formatted message 𝑀′, given its message
+    /// representative `mu = H(BytesToBits(tr)||M', 64)`.
     ///
-    /// **Input**:  Public key 𝑝𝑘 ∈ 𝔹^{32+32𝑘(bitlen(𝑞−1)−𝑑),
-    ///             message 𝑀′ ∈ {0, 1}∗,
+    /// **Input**:  Public key 𝑝𝑘, message representative `mu`,
     ///             Signature 𝜎 ∈ 𝔹^{𝜆/4+ℓ⋅32⋅(1+bitlen(𝛾1 −1))+𝜔+𝑘}. <br>
     /// **Output**: Boolean
-    // Note the M' is assembled here from provided elements, rather than by caller.
+    // Note the caller assembles M' and passes the message representative µ,
+    // so that pure, pre-hash, internal and external-µ verification all share this function.
     // Further, a deserialized public key struct has a variety of pre-computed
     // elements ready-to-go.
-    fn verify_internal(
-        epk: &Self::PublicKey,
-        m: &[u8],
-        sig: &Self::Signature,
-        ctx: &[u8],
-        oid: &[u8],
-        phm: &[u8],
-        nist: bool,
-    ) -> bool;
+    fn verify_internal(epk: &Self::PublicKey, mu: &[u8; 64], sig: &Self::Signature) -> bool;
+    /// The `tr` value cached in the private key (the hash of the public key), needed to form
+    /// the message representative µ in `Signer`.
+    fn private_key_tr(sk: &Self::PrivateKey) -> &[u8; 64];
+    /// The `tr` value cached in the public key (the hash of the public key), needed to form
+    /// the message representative µ in `Verifier`.
+    fn public_key_tr(pk: &Self::PublicKey) -> &[u8; 64];
     /// Expand the private/secret key by pre-calculating some constants used in the signing process.
     ///
     /// # Errors
