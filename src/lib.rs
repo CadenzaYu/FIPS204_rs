@@ -6,8 +6,9 @@
 //!
 //! The crate is `no_std` and needs no allocator. It provides the three standard parameter
 //! sets as [`MlDsa44`], [`MlDsa65`] and [`MlDsa87`]; keys are [`PublicKey`] and
-//! [`PrivateKey`] values parameterized by a parameter set, and implement [`Signer`],
-//! [`Verifier`] and [`SerDes`].
+//! [`PrivateKey`] values parameterized by a [`ParameterSet`], and implement [`Signer`],
+//! [`Verifier`] and [`SerDes`]. The sealed [`ParameterSet`] trait can be used as a bound
+//! in generic code.
 //!
 //! The default `default-rng` feature adds the OS random number generator conveniences
 //! [`KeyGen::try_keygen`], [`Signer::try_sign`] and [`Signer::try_hash_sign`]. Without that
@@ -148,8 +149,7 @@ mod traits;
 mod types;
 
 pub use error::Error;
-use traits::ParameterSet;
-pub use traits::{KeyGen, SerDes, Signer, Verifier};
+pub use traits::{KeyGen, ParameterSet, SerDes, Signer, Verifier};
 pub use types::pre_hash;
 
 /// Largest `PH(M)` accepted by HashML-DSA sign and verify. A longer digest is rejected
@@ -236,7 +236,7 @@ macro_rules! functionality {
         //fn
         fn key_gen(
             rng: &mut impl CryptoRngCore,
-        ) -> Result<(Self::PublicKey, Self::PrivateKey), &'static str> {
+        ) -> Result<(Self::PublicKey, Self::PrivateKey), Error> {
             ml_dsa::key_gen::<
                 { Self::CTEST },
                 { Self::K },
@@ -244,6 +244,7 @@ macro_rules! functionality {
                 { Self::PK_LEN },
                 { Self::SK_LEN },
             >(rng, Self::ETA)
+            .map_err(|_| Error::RngFailure)
         }
         fn key_gen_internal(xi: &[u8; 32]) -> (Self::PublicKey, Self::PrivateKey) {
             ml_dsa::key_gen_internal::<
@@ -258,7 +259,7 @@ macro_rules! functionality {
             esk: &Self::PrivateKey,
             mu: &[u8; 64],
             rnd: &[u8; 32],
-        ) -> Result<Self::Signature, &'static str> {
+        ) -> Result<Self::Signature, Error> {
             ml_dsa::sign_internal::<
                 { Self::CTEST },
                 { Self::K },
@@ -277,6 +278,7 @@ macro_rules! functionality {
                 mu,
                 rnd,
             )
+            .map_err(|_| Error::TooManyAttempts)
         }
         fn verify_internal(epk: &Self::PublicKey, mu: &[u8; 64], sig: &Self::Signature) -> bool {
             ml_dsa::verify_internal::<
@@ -304,11 +306,13 @@ macro_rules! functionality {
         fn public_key_tr(pk: &Self::PublicKey) -> &[u8; 64] {
             &pk.tr
         }
-        fn expand_private(sk: &Self::PrivateKeyEncoded) -> Result<Self::PrivateKey, &'static str> {
+        fn expand_private(sk: &Self::PrivateKeyEncoded) -> Result<Self::PrivateKey, Error> {
             ml_dsa::expand_private::<{ Self::K }, { Self::L }, { Self::SK_LEN }>(Self::ETA, sk)
+                .map_err(|_| Error::InvalidPrivateKey)
         }
-        fn expand_public(pk: &Self::PublicKeyEncoded) -> Result<Self::PublicKey, &'static str> {
+        fn expand_public(pk: &Self::PublicKeyEncoded) -> Result<Self::PublicKey, Error> {
             ml_dsa::expand_public::<{ Self::K }, { Self::L }, { Self::PK_LEN }>(pk)
+                .map_err(|_| Error::InvalidPublicKey)
         }
         fn encode_private(sk: &Self::PrivateKey) -> Self::PrivateKeyEncoded {
             ml_dsa::encode_private::<{ Self::K }, { Self::L }, { Self::SK_LEN }, { Self::ETA }>(sk)
@@ -319,12 +323,12 @@ macro_rules! functionality {
         fn private_to_public_key(sk: &Self::PrivateKey) -> Self::PublicKey {
             ml_dsa::private_to_public_key::<{ Self::K }, { Self::L }>(sk)
         }
-        fn public_try_from(v: &[u8]) -> Result<Self::PublicKey, &'static str> {
-            let pk: Self::PublicKeyEncoded = v.try_into().map_err(|_| "Invalid length")?;
+        fn public_try_from(v: &[u8]) -> Result<Self::PublicKey, Error> {
+            let pk: Self::PublicKeyEncoded = v.try_into().map_err(|_| Error::InvalidLength)?;
             Self::expand_public(&pk)
         }
-        fn private_try_from(v: &[u8]) -> Result<Self::PrivateKey, &'static str> {
-            let sk: Self::PrivateKeyEncoded = v.try_into().map_err(|_| "Invalid length")?;
+        fn private_try_from(v: &[u8]) -> Result<Self::PrivateKey, Error> {
+            let sk: Self::PrivateKeyEncoded = v.try_into().map_err(|_| Error::InvalidLength)?;
             Self::expand_private(&sk)
         }
     };
@@ -434,7 +438,7 @@ pub struct MlDsa<P: ParameterSet> {
 /// Algorithm 7 `ML-DSA.Sign_internal(sk, 𝑀′, rnd)`: sign a caller-formatted 𝑀′.
 /// With `hedged` false, `rnd` is {0}^32 and `rng` is not used.
 ///
-/// Hidden from the docs and not part of [`crate::traits::Signer`]. The NIST internal groups in
+/// Hidden from the docs and not part of [`crate::Signer`]. The NIST internal groups in
 /// `tests/nist_vectors` call this hook. `cargo test --test` does not set `cfg(test)` on this
 /// library, so the crate's tests enable the `acvp-internal` feature through a dev-dependency on
 /// the crate itself.
@@ -478,7 +482,7 @@ impl<P: ParameterSet> PrivateKey<P> {
             rng.try_fill_bytes(&mut rnd[..])
                 .map_err(|_| Error::RngFailure)?;
         }
-        P::sign_internal(&self.sk, mu, &rnd).map_err(|_| Error::TooManyAttempts)
+        P::sign_internal(&self.sk, mu, &rnd)
     }
 }
 
@@ -515,7 +519,7 @@ impl<P: ParameterSet> KeyGen for MlDsa<P> {
     fn try_keygen_with_rng(
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Self::PublicKey, Self::PrivateKey), Error> {
-        let (pk, sk) = P::key_gen(rng).map_err(|_| Error::RngFailure)?;
+        let (pk, sk) = P::key_gen(rng)?;
         Ok((PublicKey { pk }, PrivateKey { sk }))
     }
 
@@ -567,7 +571,7 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         ]);
 
         // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd).map_err(|_| Error::TooManyAttempts)?;
+        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
 
         // 12: return 𝜎
         Ok(sig)
@@ -615,7 +619,7 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         ]);
 
         // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd).map_err(|_| Error::TooManyAttempts)?;
+        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
 
         // 25: return 𝜎
         Ok(sig)
@@ -694,7 +698,7 @@ impl<P: ParameterSet> SerDes for PublicKey<P> {
     }
 
     fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error> {
-        let pk = P::expand_public(ba).map_err(|_| Error::InvalidPublicKey)?;
+        let pk = P::expand_public(ba)?;
         Ok(PublicKey { pk })
     }
 }
@@ -707,7 +711,7 @@ impl<P: ParameterSet> SerDes for PrivateKey<P> {
     }
 
     fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error> {
-        let sk = P::expand_private(ba).map_err(|_| Error::InvalidPrivateKey)?;
+        let sk = P::expand_private(ba)?;
         Ok(PrivateKey { sk })
     }
 }
@@ -717,10 +721,7 @@ impl<P: ParameterSet> TryFrom<&[u8]> for PublicKey<P> {
     type Error = Error;
 
     fn try_from(v: &[u8]) -> Result<Self, Self::Error> {
-        if v.len() != P::PK_LEN {
-            return Err(Error::InvalidLength);
-        }
-        let pk = P::public_try_from(v).map_err(|_| Error::InvalidPublicKey)?;
+        let pk = P::public_try_from(v)?;
         Ok(PublicKey { pk })
     }
 }
@@ -729,10 +730,7 @@ impl<P: ParameterSet> TryFrom<&[u8]> for PrivateKey<P> {
     type Error = Error;
 
     fn try_from(v: &[u8]) -> Result<Self, Self::Error> {
-        if v.len() != P::SK_LEN {
-            return Err(Error::InvalidLength);
-        }
-        let sk = P::private_try_from(v).map_err(|_| Error::InvalidPrivateKey)?;
+        let sk = P::private_try_from(v)?;
         Ok(PrivateKey { sk })
     }
 }

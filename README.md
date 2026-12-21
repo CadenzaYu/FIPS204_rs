@@ -36,6 +36,8 @@
 | `MlDsa87` | 5 | 2592 B | 4896 B | 4627 B |
 
 The three sets share the same API; switching is a one-word change (`MlDsa44` -> `MlDsa65` -> `MlDsa87`).
+The parameter sets implement the sealed `ParameterSet` trait, so generic code can be written over
+`MlDsa<P>`, `PublicKey<P>` and `PrivateKey<P>`.
 
 ## Installation
 
@@ -142,6 +144,9 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
 
 - **HashML-DSA:** `Ph` and the old message-based `try_hash_sign*` / `hash_verify` signatures are
   replaced by the digest + DER OID API shown in [HashML-DSA](#hashml-dsa); `pre_hash` replaces `Ph`.
+- **Errors:** fallible APIs now return the typed `fips204_rs::Error` enum instead of
+  `&'static str`; match on its variants rather than comparing messages. `verify` and
+  `hash_verify` still return `bool`.
 - **Internal hooks:** `_internal_sign` / `_internal_verify` are removed and replaced by the
   `acvp-internal` feature hooks listed above.
 - **MSRV:** raised from 1.70 to 1.85 (`zeroize_derive` 1.5 already requires edition 2024).

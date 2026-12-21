@@ -93,7 +93,7 @@ pub mod pre_hash {
 /// Private key specific to the target security parameter set that contains
 /// precomputed elements which improve signature performance.
 ///
-/// Implements the [`crate::traits::Signer`] and [`crate::traits::SerDes`] traits.
+/// Implements the [`crate::Signer`] and [`crate::SerDes`] traits.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 #[repr(align(8))]
 pub struct PrivateKey<const K: usize, const L: usize> {
@@ -108,7 +108,7 @@ pub struct PrivateKey<const K: usize, const L: usize> {
 /// Public key specific to the target security parameter set that contains
 /// precomputed elements which improve verification performance.
 ///
-/// Implements the [`crate::traits::Verifier`] and [`crate::traits::SerDes`] traits.
+/// Implements the [`crate::Verifier`] and [`crate::SerDes`] traits.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 #[repr(align(8))]
 pub struct PublicKey<const K: usize, const L: usize> {
