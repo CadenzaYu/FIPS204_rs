@@ -160,3 +160,14 @@ fn generic_parameter_set_api() {
     generic_roundtrip::<MlDsa65ParameterSet>();
     generic_roundtrip::<MlDsa87ParameterSet>();
 }
+
+#[test]
+fn private_key_into_zeroizing_bytes_roundtrip() {
+    let (pk, sk) = MlDsa44::keygen_from_seed(&[0x33u8; 32]);
+    let sk_bytes = sk.into_zeroizing_bytes();
+    let sk2 = <MlDsa44 as KeyGen>::PrivateKey::try_from_bytes(&sk_bytes).unwrap();
+    let sig = sk2
+        .try_sign_with_seed(&[0u8; 32], b"zeroizing bytes", b"ctx")
+        .unwrap();
+    assert!(pk.verify(b"zeroizing bytes", &sig, b"ctx"));
+}

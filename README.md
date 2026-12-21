@@ -73,9 +73,15 @@ assert!(pk.verify(message, &sig, ctx));
 
 // 4. Serialize and deserialize keys (fixed-size byte arrays, validated on deserialization).
 let pk_bytes = pk.clone().into_bytes(); // [u8; 1312]
-let sk_bytes = sk.clone().into_bytes(); // [u8; 2560]
 let pk2 = <MlDsa44 as KeyGen>::PublicKey::try_from_bytes(&pk_bytes).unwrap();
 assert!(pk2.verify(message, &sig, ctx));
+
+// Private key bytes are secret: consume the key when done and keep the bytes in a
+// zeroizing wrapper. This wipes the returned buffer on drop, but not any copies you make.
+let sk_bytes = sk.into_zeroizing_bytes(); // Zeroizing<[u8; 2560]>
+let sk2 = <MlDsa44 as KeyGen>::PrivateKey::try_from_bytes(&sk_bytes).unwrap();
+let sig2 = sk2.try_sign_with_seed(&[0u8; 32], message, ctx).unwrap();
+assert!(pk2.verify(message, &sig2, ctx));
 ```
 
 `sk.try_sign` and `pk.verify` take a context string of at most 255 bytes. For deterministic
@@ -124,6 +130,12 @@ when the OID or digest length is invalid.
 - **Secret wiping.** Seeds and signing randomness (`xi`, `rnd`), secret hash intermediates (`h2`,
   `rho_prime`) and rejection-sampling / mask buffers are wiped on drop (`Zeroizing`,
   `shake256_wiped`, `scrub_hash_stack`, and `sha3`'s `zeroize` feature), following FIPS 204 §3.6.3.
+- **Serialized private keys.** `SerDes::into_bytes` consumes the key and wipes the expanded
+  in-memory key on drop, but the returned byte array is not wiped automatically. Use
+  `PrivateKey::into_zeroizing_bytes` (returns `zeroize::Zeroizing<...>`) or wipe the bytes
+  explicitly after use. Input buffers passed to `try_from_bytes` or `TryFrom<&[u8]>` remain the
+  caller's responsibility. Wiping is best-effort: the crate cannot clear copies made outside the
+  returned value.
 - **No overflow on unreduced inputs.** `NTT−1` reduces its inputs with `partial_reduce32`, so
   unreduced coefficients cannot overflow an `i32` (`GHSA-qm6h-6xvj-x26r`).
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.

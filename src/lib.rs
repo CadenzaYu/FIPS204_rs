@@ -420,6 +420,10 @@ pub struct PublicKey<P: ParameterSet> {
     pub(crate) pk: <P as traits::sealed::Sealed>::PublicKey,
 }
 /// The `PrivateKey` struct is a container for a private key specific to a given `ParameterSet`.
+///
+/// Serializing with [`SerDes::into_bytes`] consumes the key and wipes the expanded secret key in
+/// memory on drop, but the returned byte array is not wiped automatically. Prefer
+/// [`PrivateKey::into_zeroizing_bytes`] when serializing secret key material.
 #[derive(Clone)]
 pub struct PrivateKey<P: ParameterSet> {
     pub(crate) sk: <P as traits::sealed::Sealed>::PrivateKey,
@@ -725,6 +729,17 @@ impl<P: ParameterSet> SerDes for PrivateKey<P> {
     fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error> {
         let sk = P::expand_private(ba)?;
         Ok(PrivateKey { sk })
+    }
+}
+
+impl<P: ParameterSet> PrivateKey<P> {
+    /// Consumes the private key and returns its encoded bytes wrapped in [`zeroize::Zeroizing`].
+    ///
+    /// The wrapper zeroizes the byte array when dropped. This only clears the returned buffer;
+    /// it cannot prevent copies made elsewhere by callers or intermediate transport.
+    #[must_use = "the returned bytes contain secret key material"]
+    pub fn into_zeroizing_bytes(self) -> zeroize::Zeroizing<<Self as SerDes>::ByteArray> {
+        zeroize::Zeroizing::new(self.into_bytes())
     }
 }
 

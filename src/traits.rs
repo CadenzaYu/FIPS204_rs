@@ -252,11 +252,23 @@ pub trait SerDes {
 
     /// Produces a byte array of fixed-size specific to the struct being serialized.
     ///
+    /// This consumes the key. For [`PrivateKey`](crate::PrivateKey), the expanded secret key in
+    /// memory is wiped when `self` is dropped after encoding; use
+    /// `PrivateKey::into_zeroizing_bytes` to wrap the returned bytes for wiping on drop as well.
+    ///
+    /// The returned byte array is owned by the caller and is **not** wiped automatically. When
+    /// serializing a private key, place the result in a `zeroize::Zeroizing` container or wipe
+    /// it explicitly after use. Copies made outside the returned value cannot be cleared by this
+    /// crate.
+    ///
     /// Encoding undoes the cached transform. Encode a key once when the bytes are
     /// needed, and verify from the `PublicKey` rather than serializing it on each verify.
     fn into_bytes(self) -> Self::ByteArray;
 
     /// Consumes a byte array of fixed-size specific to the struct being deserialized; performs validation.
+    ///
+    /// The input array is borrowed and is not wiped by this method. Callers deserializing secret
+    /// key material remain responsible for wiping the input buffer after use.
     ///
     /// # Errors
     /// Returns [`Error::InvalidPublicKey`] or [`Error::InvalidPrivateKey`] on malformed input.
@@ -317,7 +329,7 @@ pub(crate) mod sealed {
         type PrivateKey: Clone + Send + Sync;
         type PublicKey: Clone + Send + Sync;
         type Signature;
-        type PrivateKeyEncoded;
+        type PrivateKeyEncoded: zeroize::Zeroize;
         type PublicKeyEncoded;
 
         fn key_gen(
