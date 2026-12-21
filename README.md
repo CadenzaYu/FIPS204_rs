@@ -1,123 +1,217 @@
 # fips204_rs
 
-Pure Rust implementation of the [FIPS 204] Module-Lattice-Based Digital Signature Standard .
+**Pure Rust, `no_std` implementation of [FIPS 204] ML-DSA (ML-DSA-44 / ML-DSA-65 / ML-DSA-87) and HashML-DSA.**
 
-See <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf> for a full description of the target functionality.
+[![CI](https://github.com/John-Yu/FIPS204_rs/actions/workflows/rust.yml/badge.svg)](https://github.com/John-Yu/FIPS204_rs/actions/workflows/rust.yml)
+[![crates.io](https://img.shields.io/crates/v/fips204_rs.svg)](https://crates.io/crates/fips204_rs)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![MSRV](https://img.shields.io/badge/MSRV-1.85-blue.svg)](#feature-flags-and-requirements)
+[![no_std](https://img.shields.io/badge/no__std-compatible-brightgreen.svg)](#highlights)
 
-## Security warnings
+## Highlights
 
-The implementation contained in this crate has never been independently audited!
+- **All three standard parameter sets** through one generic API: `MlDsa44`, `MlDsa65` and `MlDsa87`.
+- **Object-oriented, type-safe interface**: `PrivateKey<P>` implements `Signer`, `PublicKey<P>` implements
+  `Verifier`, and both implement `SerDes`. Keys know their parameter set at compile time.
+- **`no_std`, no allocator, no `unsafe`**: the crate is `#![no_std]` and `#![forbid(unsafe_code)]`, and
+  only needs `sha3`, `zeroize` and `rand_core` at runtime (`sha2` is not required by the library).
+- **Includes the upstream security fixes**: the core implementation and security fixes are synced with
+  [fips204](https://github.com/integritychain/fips204) 0.5.2, including the fixes for
+  `GHSA-qm6h-6xvj-x26r`, `GHSA-76g4-mq38-7mcv` and `GHSA-p9j3-gfcv-m6fg` (see
+  [Security properties](#security-properties)).
+- **HashML-DSA ready**: pass a message digest and its DER-encoded OID; 12 standard OID constants
+  (`SHA2_224` ... `SHAKE_256`) are provided in [`pre_hash`](#hashml-dsa).
+- **Memory hygiene**: secret seeds, signing randomness and secret hash intermediates are wiped on drop.
 
-USE AT YOUR OWN RISK!
+> **Warning**
+>
+> This implementation has never been independently audited. **Use at your own risk.**
 
-## Constant-time and memory hygiene
+## Parameter sets
 
-Synced with upstream [fips204](https://github.com/integritychain/fips204) 0.5.2 (see the `0.5.0`, `0.5.1` and `0.5.2` entries of its
-CHANGELOG):
+| Parameter set | NIST security category | Public key | Private key | Signature |
+| :-: | :-: | --: | --: | --: |
+| `MlDsa44` | 2 | 1312 B | 2560 B | 2420 B |
+| `MlDsa65` | 3 | 1952 B | 4032 B | 3309 B |
+| `MlDsa87` | 5 | 2592 B | 4896 B | 4627 B |
 
-- Within one attempt, key generation and signing avoid branches on secret data. The rejection
-  loops in `ExpandS` and `ML-DSA.Sign_internal` may repeat, so the number of attempts is not
-  constant. `rho` (stored in the public key) and the random number generator are not treated as
-  secret. Verification operates on public data only.
-- Signing stops after the FIPS 204 Appendix C limit of 814 attempts and returns an error, so a
-  malformed private key cannot make it loop forever. Deserializing a private key rejects `s1` or
-  `s2` coefficients outside `[−η, η]`.
-- Seeds, signing randomness and secret hash intermediates are wiped on drop (FIPS 204 §3.6.3).
-- `NTT−1` reduces its inputs, so unreduced inputs cannot overflow an `i32`.
+The three sets share the same API; switching is a one-word change (`MlDsa44` -> `MlDsa65` -> `MlDsa87`).
 
-## Examples
+## Installation
 
-The functionality is extremely simple to use, as demonstrated by the following example.
-
-(See `integration.rs` for the full example.)
-
-```rust
-use fips204_rs::{KeyGen, MlDsa44, SerDes, Signer, Verifier};  // Could also be MlDsa65 or MlDsa87.
-
-    let message = [0u8, 1, 2, 3, 4, 5, 6, 7];
-
-    // Generate key pair and signature
-    let (pk1, sk) = MlDsa44::try_keygen().unwrap(); // Generate both public and secret keys
-    let sig = sk.try_sign(&message, &[]).unwrap(); // Use the secret key to generate a message signature
-
-    // Serialize then send the public key, message and signature
-    let (pk_send, msg_send, sig_send) = (pk1.into_bytes(), message, sig);
-    let (pk_recv, msg_recv, sig_recv) = (pk_send, msg_send, sig_send);
-
-    // Deserialize the public key and signature, then verify the message
-    let pk2 = <MlDsa44 as KeyGen>::PublicKey::try_from_bytes(&pk_recv).unwrap();
-    let v = pk2.verify(&msg_recv, &sig_recv, &[]); // Use the public to verify message signature
-    assert!(v);
-
+```toml
+[dependencies]
+fips204_rs = "2"
 ```
 
-HashML-DSA (FIPS 204 Algorithms 4 and 5) takes the message digest and the DER-encoded OID of the
-pre-hash function; the caller hashes the message. As in upstream fips204 0.5.0, this replaces the
-old `Ph` enum (breaking change in 2.0.0):
+The `default-rng` feature is enabled by default and provides the OS-RNG convenience methods
+(`try_keygen`, `try_sign`, `try_hash_sign`). To bring your own RNG, disable default features:
+
+```toml
+fips204_rs = { version = "2", default-features = false }
+```
+
+## Quick start
 
 ```rust
-use fips204_rs::{pre_hash, MlDsa44, Signer, Verifier};
-use sha2::{Digest, Sha256};
+use fips204_rs::{KeyGen, MlDsa44, SerDes, Signer, Verifier};
+
+let message = b"hello world";
+let ctx: &[u8] = b"example context"; // up to 255 bytes; may be empty
+
+// 1. Generate a key pair with the OS random number generator.
+let (pk, sk) = MlDsa44::try_keygen().unwrap();
+
+// 2. Sign a message (hedged signing with fresh randomness).
+let sig = sk.try_sign(message, ctx).unwrap();
+
+// 3. Verify.
+assert!(pk.verify(message, &sig, ctx));
+
+// 4. Serialize and deserialize keys (fixed-size byte arrays, validated on deserialization).
+let pk_bytes = pk.clone().into_bytes(); // [u8; 1312]
+let sk_bytes = sk.clone().into_bytes(); // [u8; 2560]
+let pk2 = <MlDsa44 as KeyGen>::PublicKey::try_from_bytes(&pk_bytes).unwrap();
+assert!(pk2.verify(message, &sig, ctx));
+```
+
+`sk.try_sign` and `pk.verify` take a context string of at most 255 bytes. For deterministic
+signing, use `try_sign_with_seed(&[0u8; 32], message, ctx)`: an all-zero 32-byte seed is the
+FIPS 204 deterministic variant (`rnd = 0^32`), while any other value supplies caller-chosen
+hedging randomness.
+
+## HashML-DSA
+
+HashML-DSA (FIPS 204 Algorithms 4 and 5) signs a digest of the message. The caller hashes the
+message and passes the digest together with the DER-encoded OID of the pre-hash function:
+
+```rust
+use fips204_rs::{pre_hash, KeyGen, MlDsa44, Signer, Verifier};
+use sha2::{Digest, Sha256}; // add `sha2 = "0.10"` to your dependencies
 
 let message = b"message";
 let (pk, sk) = MlDsa44::try_keygen().unwrap();
 let digest = Sha256::digest(message);
-let sig = sk.try_hash_sign(&digest, &[], &pre_hash::SHA2_256).unwrap();
-assert!(pk.hash_verify(&digest, &sig, &[], &pre_hash::SHA2_256));
+
+let sig = sk.try_hash_sign(&digest[..], b"ctx", &pre_hash::SHA2_256).unwrap();
+assert!(pk.hash_verify(&digest[..], &sig, b"ctx", &pre_hash::SHA2_256));
 ```
 
-For a `pre_hash` OID the digest must be the full output of that function (SHAKE128 and SHAKE256
-mean 32 and 64 bytes); another DER-encoded OID takes a digest of up to 1024 bytes.
+`pre_hash` contains DER-encoded OIDs for `SHA2_224`, `SHA2_256`, `SHA2_384`, `SHA2_512`,
+`SHA2_512_224`, `SHA2_512_256`, `SHA3_224`, `SHA3_256`, `SHA3_384`, `SHA3_512`, `SHAKE_128` and
+`SHAKE_256`. For these OIDs the digest must be exactly the function's output length (for example
+32 bytes for SHA-256 and SHAKE128, 64 bytes for SHA-512 and SHAKE256); any other DER-encoded OID
+accepts a digest of up to 1024 bytes. Signing returns an error and verification returns `false`
+when the OID or digest length is invalid.
+
+> **Upgrading from 1.x:** the 2.0.0 HashML-DSA API replaces the old `Ph` enum with the digest +
+> OID form shown above.
+
+## Security properties
+
+- **Branch-free secret paths within one attempt.** Key generation and signing use masked
+  arithmetic (`neg_mask` with `black_box`, mask-based norms and hints, wrapping arithmetic on
+  secret values) so that secret data does not control branches. The rejection loops in `ExpandS`
+  and `ML-DSA.Sign_internal` may repeat, so the *number of attempts* is not constant; `rho`
+  (stored in the public key) and the random number generator are not treated as secret.
+  Verification operates on public data only.
+- **Bounded work on malformed keys.** Signing stops after the FIPS 204 Appendix C limit of 814
+  attempts and returns an error. Deserializing a private key rejects `s1` or `s2` coefficients
+  outside `[−η, η]`.
+- **Secret wiping.** Seeds and signing randomness (`xi`, `rnd`), secret hash intermediates (`h2`,
+  `rho_prime`) and rejection-sampling / mask buffers are wiped on drop (`Zeroizing`,
+  `shake256_wiped`, `scrub_hash_stack`, and `sha3`'s `zeroize` feature), following FIPS 204 §3.6.3.
+- **No overflow on unreduced inputs.** `NTT−1` reduces its inputs with `partial_reduce32`, so
+  unreduced coefficients cannot overflow an `i32` (`GHSA-qm6h-6xvj-x26r`).
+- **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
+
+The fixes for `GHSA-qm6h-6xvj-x26r`, `GHSA-76g4-mq38-7mcv` and `GHSA-p9j3-gfcv-m6fg` come from
+upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
+
+## Feature flags and requirements
+
+- **MSRV:** Rust 1.85 (the same as upstream fips204 0.5.x). `cargo +1.85.0 test` passes.
+- **`default-rng`** *(enabled by default)*: adds `KeyGen::try_keygen`, `Signer::try_sign` and
+  `Signer::try_hash_sign`, which use `rand_core::OsRng`. Without it, use the `*_with_rng` methods
+  or the `*_with_seed` methods.
+- **`acvp-internal`** *(disabled by default)*: exposes hidden hooks used by the crate's own NIST
+  ACVP internal test groups (`sign_internal`, `sign_mu`, `verify_internal`, `verify_mu`). Not a
+  stable public API.
+
+## Upgrading from 1.x to 2.0.0
+
+- **HashML-DSA:** `Ph` and the old message-based `try_hash_sign*` / `hash_verify` signatures are
+  replaced by the digest + DER OID API shown in [HashML-DSA](#hashml-dsa); `pre_hash` replaces `Ph`.
+- **Internal hooks:** `_internal_sign` / `_internal_verify` are removed and replaced by the
+  `acvp-internal` feature hooks listed above.
+- **MSRV:** raised from 1.70 to 1.85 (`zeroize_derive` 1.5 already requires edition 2024).
+- **Dependencies:** `sha2` is no longer a runtime dependency.
+- **New error paths:** signing can return an error after 814 rejected attempts, and private key
+  deserialization rejects out-of-range `s1` / `s2` coefficients.
+- **Security:** includes the upstream 0.5.1 / 0.5.2 constant-time, overflow and zeroization fixes.
+
+## Performance
+
+Measured on 2026-12-21: Windows 11 26H2, Intel® Core™ i7-8700K CPU @ 3.70GHz, `cargo bench`
+(see `benches/benchmark.rs`). Values are Criterion medians.
+
+| Operation | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+| :-: | --: | --: | --: |
+| Key generation | 117.4 µs | 201.8 µs | 300.0 µs |
+| Signing | 393.1 µs | 618.3 µs | 723.6 µs |
+| Verification | 85.3 µs | 137.8 µs | 233.9 µs |
+
+<details>
+<summary>Criterion intervals [low median high]</summary>
+
+| Function | Time |
+| :-: | :-: |
+| `ml_dsa_44 keygen` | `[115.89 µs 117.43 µs 119.80 µs]` |
+| `ml_dsa_65 keygen` | `[199.72 µs 201.80 µs 205.49 µs]` |
+| `ml_dsa_87 keygen` | `[297.63 µs 300.03 µs 303.82 µs]` |
+| `ml_dsa_44 sk sign` | `[387.96 µs 393.13 µs 398.51 µs]` |
+| `ml_dsa_65 sk sign` | `[607.34 µs 618.28 µs 630.07 µs]` |
+| `ml_dsa_87 sk sign` | `[713.29 µs 723.57 µs 733.90 µs]` |
+| `ml_dsa_44 pk verify` | `[84.893 µs 85.252 µs 85.642 µs]` |
+| `ml_dsa_65 pk verify` | `[137.37 µs 137.80 µs 138.30 µs]` |
+| `ml_dsa_87 pk verify` | `[232.69 µs 233.89 µs 235.45 µs]` |
+
+</details>
+
+Relative to a same-day measurement of the pre-2.0.0 baseline (`b7ca0fb`) on the same machine,
+signing is about 15-23% slower; key generation and verification are unchanged within run-to-run
+variance. The cost comes from the upstream fips204 0.5.x hardening ported into 2.0.0: branch-free
+masking with `black_box`, wrapping arithmetic on secret data, and wiping secret intermediates
+(`rho_prime`, `h2`, rejection-sampling and mask buffers) through `Zeroizing`, `shake256_wiped` /
+`scrub_hash_stack` and `sha3`'s `zeroize` feature.
+
+## Relationship to upstream fips204
+
+This crate was inspired by [fips204](https://github.com/integritychain/fips204), an outstanding
+project by [Eric Schorn](<eschorn@integritychain.com>). Its low-level implementation tracks
+upstream (currently 0.5.2), while this crate adds a different, object-oriented interface:
+parameter-set-generic key types that implement the signing, verification and serialization
+traits, with `MlDsa44` / `MlDsa65` / `MlDsa87` as entry points. Thanks to Eric Schorn.
+
+## Authors
+
+- [John-Yu](https://github.com/John-Yu)
 
 ## License
 
 Licensed under either of
 
-* [MIT license](http://opensource.org/licenses/MIT)
-* [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0)
+- [MIT license](https://opensource.org/licenses/MIT)
+- [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0)
 
 at your option.
 
 Copyright 2025 [John-Yu](https://github.com/John-Yu).
 
-### Thanks
+## Contribution
 
-This was inspired by [fips204](https://github.com/integritychain/fips204).
-which is an outstanding project developed by [Eric Schorn](<eschorn@integritychain.com>).
-
-I implemented a new interface with the following changes:
- - Updated traits.rs and ml_dsa.rs.
- - Rewrote lib.rs.
-
-Thanks to Eric Schorn.
-
-### Benchmark
-
-(OS: windows11 24H2, CPU: Intel® Core™  i7-8700K 3.70GHz, See `benchmark.rs` for the details)
-
-| function | times |
-|:-:|:-:|
-| ml_dsa_44 keygen |time:   [113.13 µs 113.30 µs 113.53 µs] |
-| ml_dsa_65 keygen |time:   [200.16 µs 200.36 µs 200.60 µs] |
-| ml_dsa_87 keygen |time:   [298.31 µs 298.52 µs 298.78 µs] |
-| ml_dsa_44 sk sign |time:   [295.14 µs 297.91 µs 300.87 µs] |
-| ml_dsa_65 sk sign |time:   [476.08 µs 481.52 µs 487.08 µs] |
-| ml_dsa_87 sk sign |time:   [590.45 µs 596.85 µs 603.41 µs] |
-| ml_dsa_44 pk verify |time:   [81.748 µs 81.793 µs 81.840 µs] |
-| ml_dsa_65 pk verify |time:   [136.72 µs 136.98 µs 137.32 µs] |
-| ml_dsa_87 pk verify |time:   [236.14 µs 236.57 µs 237.14 µs] |
-
-### Authors
-
-* [John-Yu](https://github.com/John-Yu)
-
-### Contribution
-
-Unless you explicitly state otherwise, any contribution intentionally
-submitted for inclusion in the work by you, as defined in the Apache-2.0
-license, shall be dual licensed as above, without any additional terms or
-conditions.
-
-[//]: # (general links)
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
 
 [FIPS 204]: https://csrc.nist.gov/pubs/fips/204/final

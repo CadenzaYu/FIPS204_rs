@@ -28,7 +28,7 @@ rand_core = { version = "0.6.4", default-features = false }
 sha3 = { version = "0.10.9", default-features = false, features = ["zeroize"] }
 
 [dev-dependencies]
-criterion = "0.4.0"
+criterion = "0.5"
 fips204_rs = { path = ".", default-features = false, features = [
     "acvp-internal",
 ] }

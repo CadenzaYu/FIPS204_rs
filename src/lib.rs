@@ -1,4 +1,78 @@
 #![no_std]
+#![forbid(unsafe_code)]
+
+//! A pure-Rust implementation of the FIPS 204 Module-Lattice-Based Digital Signature
+//! Algorithm (ML-DSA), including the HashML-DSA pre-hash variant.
+//!
+//! The crate is `no_std` and needs no allocator. It provides the three standard parameter
+//! sets as [`MlDsa44`], [`MlDsa65`] and [`MlDsa87`]; keys are [`PublicKey`] and
+//! [`PrivateKey`] values parameterized by a parameter set, and implement [`Signer`],
+//! [`Verifier`] and [`SerDes`].
+//!
+//! The default `default-rng` feature adds the OS random number generator conveniences
+//! [`KeyGen::try_keygen`], [`Signer::try_sign`] and [`Signer::try_hash_sign`]. Without that
+//! feature, pass an RNG to the `*_with_rng` methods or use the `*_with_seed` methods. The
+//! examples below use seeds so they also build without default features.
+//!
+//! # Example
+//!
+//! ```
+//! use fips204_rs::{KeyGen, MlDsa44, SerDes, Signer, Verifier};
+//!
+//! let seed = [0x42u8; 32];
+//! let (pk, sk) = MlDsa44::keygen_from_seed(&seed);
+//!
+//! let message = b"hello world";
+//! let ctx: &[u8] = b"example context"; // at most 255 bytes; may be empty
+//! // The 32-byte seed here is the per-signature randomness `rnd`. All zeros selects the
+//! // deterministic variant (FIPS 204 Algorithm 2, rnd = 0^32).
+//! let sig = sk.try_sign_with_seed(&[0u8; 32], message, ctx).unwrap();
+//! assert!(pk.verify(message, &sig, ctx));
+//!
+//! // Keys serialize to fixed-size byte arrays and are validated on deserialization.
+//! let pk_bytes = pk.clone().into_bytes(); // [u8; 1312] for ML-DSA-44
+//! let pk2 = <MlDsa44 as KeyGen>::PublicKey::try_from_bytes(&pk_bytes).unwrap();
+//! assert!(pk2.verify(message, &sig, ctx));
+//! let sk_bytes: [u8; 2560] = sk.into_bytes();
+//! ```
+//!
+//! # HashML-DSA
+//!
+//! For HashML-DSA the caller hashes the message and passes the digest together with the
+//! DER-encoded OID of the pre-hash function. [`pre_hash`] provides the DER encodings of the
+//! NIST hash and SHAKE OIDs. For those OIDs the digest must be exactly the function's output
+//! length (for example 64 bytes for SHA-512 and SHAKE256, 32 bytes for SHA-256 and SHAKE128);
+//! any other DER-encoded OID accepts a digest of up to 1024 bytes. Signing returns an error
+//! and verification returns `false` when these rules are violated.
+//!
+//! ```
+//! use fips204_rs::{pre_hash, KeyGen, MlDsa65, Signer, Verifier};
+//!
+//! let (pk, sk) = MlDsa65::keygen_from_seed(&[7u8; 32]);
+//! // Stand-in for a 64-byte SHA-512 digest of the message.
+//! let digest = [0xA5u8; 64];
+//! let sig = sk
+//!     .try_hash_sign_with_seed(&[0u8; 32], &digest, b"", &pre_hash::SHA2_512)
+//!     .unwrap();
+//! assert!(pk.hash_verify(&digest, &sig, b"", &pre_hash::SHA2_512));
+//! // The digest length must match the OID.
+//! assert!(!pk.hash_verify(&digest[..32], &sig, b"", &pre_hash::SHA2_512));
+//! ```
+//!
+//! # Errors
+//!
+//! The fallible methods return `Err` for an RNG failure, a context string longer than
+//! 255 bytes, an invalid pre-hash OID or digest length, or (for signing) more than 814
+//! rejected attempts (FIPS 204 Appendix C). [`Verifier::verify`] and
+//! [`Verifier::hash_verify`] return `false` for invalid inputs or signatures. Deserializing a
+//! private key also rejects `s1` or `s2` coefficients outside `[−η, η]`.
+//!
+//! # Security
+//!
+//! The implementation has not been independently audited. Within one attempt,
+//! secret-dependent code paths avoid branches on secret data; secret temporaries are wiped on
+//! drop; and the crate forbids `unsafe` code. See the README and the upstream
+//! [fips204](https://github.com/integritychain/fips204) for details.
 
 // Implements FIPS 204 Module-Lattice-Based Digital Signature Standard.
 // See <https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf>
@@ -106,6 +180,45 @@ fn check_pre_hash(hash: &[u8], hash_oid: &[u8]) -> Result<(), &'static str> {
 // Applies across all security parameter sets
 pub(crate) const Q: i32 = 8_380_417; // 2^23 - 2^13 + 1 = 0x7FE001; page 15 table 1 first row
 pub(crate) const D: u32 = 13; // See page 15 table 1 third row
+
+/// Compile-time checks of the FIPS 204 parameter tables: the fixed encoded sizes must agree
+/// with the formulas in the standard, and the bounded parameters must be legal values.
+const fn check_parameter_set<P: ParameterSet>() {
+    let bitlen_q = helpers::bit_length(Q - 1);
+    assert!(
+        P::PK_LEN == 32 + 32 * P::K * (bitlen_q - D as usize),
+        "PK_LEN does not match the FIPS 204 formula"
+    );
+    assert!(
+        P::SK_LEN
+            == 32
+                + 32
+                + 64
+                + 32 * ((P::L + P::K) * helpers::bit_length(2 * P::ETA) + D as usize * P::K),
+        "SK_LEN does not match the FIPS 204 formula"
+    );
+    assert!(
+        P::SIG_LEN
+            == P::LAMBDA / 4
+                + P::L * 32 * (1 + helpers::bit_length(P::GAMMA1 - 1))
+                + P::OMEGA as usize
+                + P::K,
+        "SIG_LEN does not match the FIPS 204 formula"
+    );
+    assert!(P::ETA == 2 || P::ETA == 4, "ETA must be 2 or 4");
+    assert!(
+        P::GAMMA1 == 1 << 17 || P::GAMMA1 == 1 << 19,
+        "GAMMA1 must be 2^17 or 2^19"
+    );
+    assert!(
+        P::GAMMA2 == (Q - 1) / 88 || P::GAMMA2 == (Q - 1) / 32,
+        "GAMMA2 must be (q - 1) / 88 or (q - 1) / 32"
+    );
+    assert!(
+        P::K > 0 && P::L > 0 && P::LAMBDA > 0 && P::TAU > 0 && P::OMEGA > 0,
+        "parameter values must be positive"
+    );
+}
 
 // This common functionality is injected into each security parameter set, and is
 // largely a lightweight wrapper into the ml_dsa functions.
@@ -277,15 +390,33 @@ impl ParameterSet for MlDsa87ParameterSet {
     functionality!();
 }
 
+// Evaluate the parameter table checks for each built-in parameter set at compile time.
+const _: () = check_parameter_set::<MlDsa44ParameterSet>();
+const _: () = check_parameter_set::<MlDsa65ParameterSet>();
+const _: () = check_parameter_set::<MlDsa87ParameterSet>();
+
 /// The `PublicKey` struct is a container for a public key specific to a given `ParameterSet`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PublicKey<P: ParameterSet> {
     pub(crate) pk: P::PublicKey,
 }
 /// The `PrivateKey` struct is a container for a private key specific to a given `ParameterSet`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PrivateKey<P: ParameterSet> {
     pub(crate) sk: P::PrivateKey,
+}
+
+impl<P: ParameterSet> core::fmt::Debug for PublicKey<P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PublicKey").finish_non_exhaustive()
+    }
+}
+
+impl<P: ParameterSet> core::fmt::Debug for PrivateKey<P> {
+    /// Redacted: secret key material is never printed.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrivateKey").finish_non_exhaustive()
+    }
 }
 
 /// The `MlDsa` struct is a container for ML-DSA operations parameterized by a specific
