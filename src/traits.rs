@@ -5,7 +5,8 @@ use rand_core::OsRng;
 use rand_core::{CryptoRng, CryptoRngCore, RngCore};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// The `KeyGen` trait is defined to allow trait objects for keygen.
+/// The `KeyGen` trait is implemented by the algorithm type of each security parameter set
+/// (for example [`crate::MlDsa44`]).
 pub trait KeyGen {
     /// An expanded public key containing precomputed elements to increase (repeated)
     /// verify performance. Derived from the public key.
@@ -88,10 +89,12 @@ pub trait Signer {
         ctx: &[u8],
     ) -> Result<Self::Signature, &'static str>;
     /// Attempt to sign the given message, returning a digital signature on success, or an error if
-    /// something went wrong. This function utilizes the **provided seed to support (less common)
-    /// deterministic signatures**. Within one attempt, signing avoids branches on secret data.
-    /// The rejection loop in FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the
-    /// number of attempts is not constant. `rho`, stored in the public key, is not treated as secret.
+    /// something went wrong. The 32-byte `seed` is used directly as the per-signature randomness
+    /// `rnd` (FIPS 204 Algorithm 2): an all-zero seed selects the deterministic variant, while any
+    /// other value supplies caller-chosen hedging randomness. It is not a private-key seed.
+    /// Within one attempt, signing avoids branches on secret data. The rejection loop in
+    /// FIPS 204 Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the number of attempts is
+    /// not constant. `rho`, stored in the public key, is not treated as secret.
     ///
     /// # Errors
     /// Returns an error when the `ctx` is longer than 255 bytes, or when signing exceeds the
@@ -153,7 +156,9 @@ pub trait Signer {
     /// error if something went wrong. `hash` is `PH(M)` and `hash_oid` is the DER encoding of that
     /// pre-hash, including the tag and length. [`crate::pre_hash`] provides the NIST CSOR encodings,
     /// and for those `hash` must be the whole digest. This function does not hash `hash` again.
-    /// It utilizes the **provided seed to support (less common) deterministic signatures**.
+    /// The 32-byte `seed` is used directly as the per-signature randomness `rnd`: an all-zero seed
+    /// selects the deterministic variant, while any other value supplies caller-chosen hedging
+    /// randomness. It is not a private-key seed.
     /// Within one attempt, signing avoids branches on secret data. The rejection loop in FIPS 204
     /// Algorithm 7, `ML-DSA.Sign_internal`, may repeat, so the number of attempts is not constant.
     /// `rho`, stored in the public key, is not treated as secret.
