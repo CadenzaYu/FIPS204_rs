@@ -135,6 +135,14 @@ pub(crate) fn simple_bit_pack(w: &R, b: i32, bytes_out: &mut [u8]) {
 ///             Security parameter `a` must be non-negative and have a bit length of less than 20.
 ///             Security parameter `b` must be positive and have a bit length of less than 20.<br>
 /// **Output**: A byte string of length `32·bitlen(a + b)`.
+// The coefficients are secret when `sk_encode()` passes `s1`, `s2` (a = b = η) and `t0` (a = 4095,
+// b = 4096). `sig_encode()` passes `z` (a = γ1 − 1, b = γ1), and `simple_bit_pack()` passes `t1`
+// and, on every signing attempt, `w1`, both with a = 0. So `b − coeff` and `coeff` are cast, not
+// taken through `abs_diff()` and `unsigned_abs()`, which can compile to a branch on a
+// coefficient. The range that the `debug_assert!` below requires makes the casts exact: `coeff`
+// is at most `b`, and is not negative when `a` is 0. Only the `dudect` measurement hook, which
+// skips the norm test on `z`, can pass a coefficient outside that range.
+#[allow(clippy::cast_sign_loss)]
 pub(crate) fn bit_pack(w: &R, a: i32, b: i32, bytes_out: &mut [u8]) {
     debug_assert!((0..(1024 * 1024)).contains(&a), "Alg 17: a out of range");
     debug_assert!((1..(1024 * 1024)).contains(&b), "Alg 17: b out of range");
@@ -161,10 +169,10 @@ pub(crate) fn bit_pack(w: &R, a: i32, b: i32, bytes_out: &mut [u8]) {
     for coeff in w.0 {
         // if we have a negative `a` bound, subtract from b and shift into empty/upper part of temp
         if a > 0 {
-            temp |= b.abs_diff(coeff) << bit_index;
+            temp |= (b.wrapping_sub(coeff) as u32) << bit_index;
         // Otherwise, we just shift and drop into empty/upper part of temp
         } else {
-            temp |= coeff.unsigned_abs() << bit_index;
+            temp |= (coeff as u32) << bit_index;
         }
         // account for the amount of bits we now have in temp
         bit_index += bitlen;
@@ -467,6 +475,9 @@ mod tests {
         assert_eq!(-4, res);
     }
 
+    // `debug_assert` only. Release builds omit it, so this test is not part of
+    // `cargo test --release`.
+    #[cfg(debug_assertions)]
     #[should_panic]
     #[allow(clippy::should_panic_without_expect)]
     #[test]
@@ -476,6 +487,7 @@ mod tests {
         assert!(res.is_err());
     }
 
+    #[cfg(debug_assertions)]
     #[should_panic]
     #[allow(clippy::should_panic_without_expect)]
     #[test]
@@ -525,6 +537,57 @@ mod tests {
         assert!(res.is_err());
     }
 
+    // `bit_pack()` as released in 0.5.1, which took the absolute value on both arms
+    fn bit_pack_0_5_1(w: &R, a: i32, b: i32, bytes_out: &mut [u8]) {
+        let bitlen = bit_length(a + b);
+        let (mut temp, mut byte_index, mut bit_index) = (0u32, 0, 0);
+        for coeff in w.0 {
+            if a > 0 {
+                temp |= b.abs_diff(coeff) << bit_index;
+            } else {
+                temp |= coeff.unsigned_abs() << bit_index;
+            }
+            bit_index += bitlen;
+            while bit_index > 7 {
+                bytes_out[byte_index] = temp.to_le_bytes()[0];
+                temp >>= 8;
+                byte_index += 1;
+                bit_index -= 8;
+            }
+        }
+    }
+
+    // Every coefficient in [−a, b], for each (a, b) a caller passes: `s1` and `s2` (η = 2 and 4),
+    // `t0`, `z` (γ1 = 2^17 and 2^19), `t1`, and `w1` (ML-DSA-44, then ML-DSA-65 and ML-DSA-87)
+    #[test]
+    fn bit_pack_matches_0_5_1_on_every_coefficient() {
+        let pairs = [
+            (2, 2),
+            (4, 4),
+            (4095, 4096),
+            ((1 << 17) - 1, 1 << 17),
+            ((1 << 19) - 1, 1 << 19),
+        ];
+        let simple = [1023, 43, 15];
+        for (a, b) in pairs.into_iter().chain(simple.map(|b| (0, b))) {
+            let len = 32 * bit_length(a + b);
+            let (mut new, mut old) = ([0u8; 32 * 20], [0u8; 32 * 20]);
+            for start in (-a..=b).step_by(256) {
+                // 256 consecutive values, capped at b
+                let w = R(core::array::from_fn(|n| {
+                    (start + i32::try_from(n).unwrap()).min(b)
+                }));
+                bit_pack(&w, a, b, &mut new[..len]);
+                bit_pack_0_5_1(&w, a, b, &mut old[..len]);
+                assert_eq!(
+                    new[..len],
+                    old[..len],
+                    "bit_pack(a = {a}, b = {b}), from {start}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_simple_bit_pack_validation1() {
         let mut random_bytes = [0u8; 32 * 6];
@@ -534,6 +597,7 @@ mod tests {
         // no panic is good news
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 16: b out of range")]
     fn test_simple_bit_pack_b_range() {
@@ -542,6 +606,7 @@ mod tests {
         simple_bit_pack(&w, 0, &mut bytes); // b must be positive
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 16: w out of range")]
     fn test_simple_bit_pack_w_range() {
@@ -551,6 +616,7 @@ mod tests {
         simple_bit_pack(&w, 3, &mut bytes); // w coefficient > b
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 16: incorrect size of output bytes")]
     fn test_simple_bit_pack_output_size() {
@@ -559,6 +625,7 @@ mod tests {
         simple_bit_pack(&w, 2, &mut bytes);
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 17: a out of range")]
     fn test_bit_pack_a_range() {
@@ -567,6 +634,7 @@ mod tests {
         bit_pack(&w, -1, 2, &mut bytes); // a must be non-negative
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 17: b out of range")]
     fn test_bit_pack_b_range() {
@@ -575,6 +643,7 @@ mod tests {
         bit_pack(&w, 0, 0, &mut bytes); // b must be positive
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 17: w out of range")]
     fn test_bit_pack_w_range() {
@@ -584,6 +653,7 @@ mod tests {
         bit_pack(&w, 2, 5, &mut bytes); // w coefficient outside [-a,b] range
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 18: b out of range")]
     fn test_simple_bit_unpack_b_range() {
@@ -591,6 +661,7 @@ mod tests {
         let _unused = simple_bit_unpack(&bytes, 0); // b must be positive
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 18: bad output size")]
     fn test_simple_bit_unpack_input_size() {
@@ -598,6 +669,7 @@ mod tests {
         let _unused = simple_bit_unpack(&bytes, 2);
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 20: omega+K out of range")]
     fn test_hint_bit_pack_omega_k_range() {
@@ -607,6 +679,7 @@ mod tests {
         hint_bit_pack::<false, K>(2, &h, &mut y_bytes); // omega + K must be < 256
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 20: h not 0/1")]
     fn test_hint_bit_pack_h_range() {
@@ -617,6 +690,7 @@ mod tests {
         hint_bit_pack::<false, K>(2, &h, &mut y_bytes);
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "Alg 21: omega+K too large")]
     fn test_hint_bit_unpack_omega_k_range() {

@@ -3,7 +3,9 @@
 use crate::encodings::{
     pk_decode, pk_encode, sig_decode, sig_encode, sk_decode, sk_encode, w1_encode,
 };
-use crate::hashing::{expand_a, expand_mask, expand_s, h256_xof, sample_in_ball};
+use crate::hashing::{
+    expand_a, expand_mask, expand_s, h256_xof, sample_in_ball, scrub_hash_stack, shake256_wiped,
+};
 use crate::helpers::{
     add_vector_ntt, center_mod, full_reduce32, infinity_norm, mat_vec_mul, mont_reduce,
     partial_reduce32, to_mont,
@@ -14,6 +16,13 @@ use crate::types::{PrivateKey, PublicKey, R, T};
 use crate::{D, Q};
 use rand_core::CryptoRngCore;
 use sha3::digest::XofReader;
+use zeroize::{Zeroize, Zeroizing};
+
+/// The bound on signing attempts in `sign_internal()`, from FIPS 204 Appendix C, Table 3. A
+/// correct key reaches it with probability about 2^−256. A private key whose t0 does not match
+/// its other parts can be rejected on every attempt, and without the bound signing would never
+/// finish. The bound also keeps κ ≤ 813·ℓ, so its 16-bit counter cannot wrap.
+const MAX_SIGN_ATTEMPTS: u16 = 814;
 
 /// # Algorithm: 1 `ML-DSA.KeyGen()` on page 17.
 /// Generates a public-private key pair.
@@ -39,8 +48,9 @@ pub(crate) fn key_gen<
     // 2: if ξ = NULL then
     // 3:   return ⊥    ▷ return an error indication if random bit generation failed
     // 4: end if
-    let mut xi = [0u8; 32];
-    rng.try_fill_bytes(&mut xi)
+    // ξ is wiped when it goes out of scope, including on an RNG failure (FIPS 204 §3.6.3)
+    let mut xi = Zeroizing::new([0u8; 32]);
+    rng.try_fill_bytes(&mut xi[..])
         .map_err(|_| "KeyGen: Random number generator failed")?;
 
     // 5: return ML-DSA.KeyGen_internal(𝜉)
@@ -68,18 +78,22 @@ pub(crate) fn key_gen_internal<
 ) -> (PublicKey<K, L>, PrivateKey<K, L>) {
     //
     // 1: (rho, rho′, 𝐾) ∈ 𝔹^{32} × 𝔹^{64} × 𝔹^{32} ← H(𝜉||IntegerToBytes(𝑘,1)||IntegerToBytes(ℓ,1),128)
-    let mut h2 = h256_xof(&[xi, &[K.to_le_bytes()[0]], &[L.to_le_bytes()[0]]]);
-    let mut rho = [0u8; 32];
-    h2.read(&mut rho);
-    let mut rho_prime = [0u8; 64];
-    h2.read(&mut rho_prime);
-    let mut cap_k = [0u8; 32];
-    h2.read(&mut cap_k);
+    // ρ′ and K are wiped when they go out of scope, and the hash leaves no copy of them
+    // (FIPS 204 §3.6.3); K is copied into sk
+    let mut h2 = Zeroizing::new([0u8; 128]);
+    shake256_wiped(
+        &[xi, &[K.to_le_bytes()[0]], &[L.to_le_bytes()[0]]],
+        &mut h2[..],
+    );
+    scrub_hash_stack();
+    let rho: [u8; 32] = h2[0..32].try_into().expect("Alg 6: try_into fail");
+    let rho_prime: &[u8; 64] = h2[32..96].try_into().expect("Alg 6: try_into fail");
+    let cap_k: &[u8; 32] = h2[96..128].try_into().expect("Alg 6: try_into fail");
 
     // There is effectively no step 2 due to formatting error in spec
 
     // 4: (s_1, s_2) ← ExpandS(ρ′)
-    let (s_1, s_2): ([R; L], [R; K]) = expand_s::<CTEST, K, L>(eta, &rho_prime);
+    let (s_1, s_2): ([R; L], [R; K]) = expand_s::<CTEST, K, L>(eta, rho_prime);
 
     // 3: cap_a_hat ← ExpandA(ρ)    ▷ A is generated and stored in NTT representation as Â
     // 5: t ← NTT−1(cap_a_hat ◦ NTT(s_1)) + s_2    ▷ Compute t = As1 + s2
@@ -140,7 +154,7 @@ pub(crate) fn key_gen_internal<
     // Now we have everything we need for private key struct
     let sk = PrivateKey {
         rho,
-        cap_k,
+        cap_k: *cap_k,
         tr,
         s_1_hat_mont,
         s_2_hat_mont,
@@ -151,6 +165,16 @@ pub(crate) fn key_gen_internal<
     (pk, sk)
 }
 
+/// Message representative 𝜇 ← H(BytesToBits(𝑡𝑟)||𝑀′, 64), step 6 of Algorithm 7 and step 7 of
+/// Algorithm 8. The caller passes `tr` followed by the pieces of 𝑀′ in order, so nothing is
+/// concatenated.
+pub(crate) fn mu(tr_and_mp: &[&[u8]]) -> [u8; 64] {
+    let mut h = h256_xof(tr_and_mp);
+    let mut mu = [0u8; 64];
+    h.read(&mut mu);
+    mu
+}
+
 /// # Algorithm 7: ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑) on page 25.
 /// Deterministic algorithm to generate a signature for a formatted message 𝑀 ′.
 ///
@@ -158,7 +182,11 @@ pub(crate) fn key_gen_internal<
 ///             formatted message 𝑀′ ∈ {0, 1}∗, and
 ///             per message randomness or dummy variable rnd ∈ 𝔹^{32}. <br>
 /// **Output**: Signature 𝜎 ∈ 𝔹^{𝜆/4+ℓ⋅32⋅(1+bitlen(𝛾1−1))+𝜔+𝑘}.
-// Note the M' is assembled here from provided elements, rather than by caller.
+///
+/// # Errors
+/// Returns an error after `MAX_SIGN_ATTEMPTS` rejected attempts (FIPS 204 Appendix C).
+// Note the caller assembles M' and passes the message representative µ (step 6, see `mu()`),
+// so that pure, pre-hash, internal and external-µ signing all share this function.
 // Further, a deserialized private key struct has a variety of pre-computed
 // elements ready-to-go.
 #[allow(
@@ -182,21 +210,17 @@ pub(crate) fn sign_internal<
     omega: i32,
     tau: i32,
     esk: &PrivateKey<K, L>,
-    message: &[u8],
-    ctx: &[u8],
-    oid: &[u8],
-    phm: &[u8],
-    rnd: [u8; 32],
-    nist: bool,
-) -> [u8; SIG_LEN] {
+    mu: &[u8; 64],
+    rnd: &[u8; 32],
+) -> Result<[u8; SIG_LEN], &'static str> {
     //
     // 1: (ρ, K, tr, s_1, s_2, t_0) ← skDecode(sk)
     // --> calculated in `expand_private()` near the bottom of this file
-    // Extract elements from private key
+    // Extract elements from private key (tr is used by the caller, for µ)
     let PrivateKey {
         rho,
         cap_k,
-        tr,
+        tr: _,
         s_1_hat_mont,
         s_2_hat_mont,
         t_0_hat_mont,
@@ -215,24 +239,13 @@ pub(crate) fn sign_internal<
     let cap_a_hat: [[T; L]; K] = expand_a::<CTEST, K, L>(rho);
 
     // 6: 𝜇 ← H(BytesToBits(𝑡𝑟)||𝑀 , 64)    ▷ Compute message representative µ
-    // Calculate mu based on which of the three different paths led us here
-    let mut h6 = if nist {
-        // 6a. NIST vectors are being applied to "internal" functions
-        h256_xof(&[tr, message])
-    } else if oid.is_empty() {
-        // 6b. From ML-DSA.Sign():  𝑀′ ← BytesToBits(IntegerToBytes(0,1) ∥ IntegerToBytes(|𝑐𝑡𝑥|,1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
-        h256_xof(&[tr, &[0u8], &[ctx.len().to_le_bytes()[0]], ctx, message])
-    } else {
-        // 6c. From HashML-DSA.Sign(): 𝑀′ ← BytesToBits(IntegerToBytes(1,1) ∥ IntegerToBytes(|𝑐𝑡𝑥|,1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀 )
-        h256_xof(&[tr, &[1u8], &[ctx.len().to_le_bytes()[0]], ctx, oid, phm])
-    };
-    let mut mu = [0u8; 64];
-    h6.read(&mut mu);
+    // --> computed by the caller with `mu()` and passed in
 
     // 7: ρ′' ← H(K || rnd || µ, 64)    ▷ Compute private random seed
-    let mut h7 = h256_xof(&[cap_k, &rnd, &mu]);
-    let mut rho_prime = [0u8; 64];
-    h7.read(&mut rho_prime);
+    // ρ″ is wiped when it goes out of scope, and the hash leaves no copy of it (FIPS 204 §3.6.3)
+    let mut rho_prime = Zeroizing::new([0u8; 64]);
+    shake256_wiped(&[cap_k, rnd, mu], &mut rho_prime[..]);
+    scrub_hash_stack();
 
     // 8: κ ← 0    ▷ Initialize counter κ
     let mut kappa_ctr = 0u16;
@@ -241,9 +254,18 @@ pub(crate) fn sign_internal<
     let mut z: [R; L];
     let mut h: [R; K];
     let mut c_tilde = [0u8; LAMBDA_DIV4];
+    let mut attempts = 0u16;
 
     // 10: while (z, h) = ⊥ do    ▷ Rejection sampling loop (with continue for ⊥)
     loop {
+        // Appendix C: stop after MAX_SIGN_ATTEMPTS, and return the same error every time. The
+        // attempts' polynomials and ρ″ wipe themselves on drop; c̃ is wiped here.
+        if attempts == MAX_SIGN_ATTEMPTS {
+            c_tilde.zeroize();
+            return Err("ML-DSA.Sign: too many attempts");
+        }
+        attempts += 1;
+
         //
         // 11: y ← ExpandMask(ρ′', κ)
         let y: [R; L] = expand_mask(gamma1, &rho_prime, kappa_ctr);
@@ -264,7 +286,7 @@ pub(crate) fn sign_internal<
         // 15: c_tildẽ ← H(mu||w1Encode(w_1), 𝜆/4)    ▷ commitment hash
         let mut w1_tilde = [0u8; W1_LEN];
         w1_encode::<K>(gamma2, &w_1, &mut w1_tilde);
-        let mut h15 = h256_xof(&[&mu, &w1_tilde]);
+        let mut h15 = h256_xof(&[mu, &w1_tilde]);
         h15.read(&mut c_tilde);
 
         // 16: c ∈ 𝑅𝑞 ← SampleInBall(c_tilde_1)    ▷ Verifier’s challenge
@@ -293,17 +315,25 @@ pub(crate) fn sign_internal<
             inv_ntt(&cs2_hat)
         };
 
+        // Steps 20, 21 and 26 add and subtract secret coefficients: `y` is within ±γ1 and the
+        // `inv_ntt()` results are in [0, q), so nothing nears the limits of an i32. The arithmetic
+        // wraps, as in `partial_reduce32()`, so that a release build with overflow checks on has
+        // no overflow-check branch on these values.
+        //
         // 20: z ← y + ⟨⟨c_s_1⟩⟩    ▷ Signer’s response
         z = core::array::from_fn(|l| {
             R(core::array::from_fn(|n| {
-                partial_reduce32(y[l].0[n] + c_s_1[l].0[n])
+                partial_reduce32(y[l].0[n].wrapping_add(c_s_1[l].0[n]))
             }))
         });
 
         // 21: r0 ← LowBits(w − ⟨⟨c_s_2⟩⟩)
         let r0: [R; K] = core::array::from_fn(|k| {
             R(core::array::from_fn(|n| {
-                low_bits(gamma2, partial_reduce32(w[k].0[n] - c_s_2[k].0[n]))
+                low_bits(
+                    gamma2,
+                    partial_reduce32(w[k].0[n].wrapping_sub(c_s_2[k].0[n])),
+                )
             }))
         });
 
@@ -335,8 +365,12 @@ pub(crate) fn sign_internal<
             R(core::array::from_fn(|n| {
                 i32::from(make_hint(
                     gamma2,
-                    Q - c_t_0[k].0[n], // no reduce
-                    partial_reduce32(w[k].0[n] - c_s_2[k].0[n] + c_t_0[k].0[n]),
+                    Q.wrapping_sub(c_t_0[k].0[n]), // no reduce
+                    partial_reduce32(
+                        w[k].0[n]
+                            .wrapping_sub(c_s_2[k].0[n])
+                            .wrapping_add(c_t_0[k].0[n]),
+                    ),
                 ))
             }))
         });
@@ -369,7 +403,9 @@ pub(crate) fn sign_internal<
     // 34: return σ
     let zmodq: [R; L] =
         core::array::from_fn(|l| R(core::array::from_fn(|n| center_mod(z[l].0[n]))));
-    sig_encode::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN>(gamma1, omega, &c_tilde, &zmodq, &h)
+    Ok(sig_encode::<CTEST, K, L, LAMBDA_DIV4, SIG_LEN>(
+        gamma1, omega, &c_tilde, &zmodq, &h,
+    ))
 }
 
 /// # Algorithm 8: ML-DSA.Verify_internal(𝑝𝑘, 𝑀′, 𝜎) on page 27.
@@ -379,7 +415,8 @@ pub(crate) fn sign_internal<
 ///             message 𝑀′ ∈ {0, 1}∗,
 ///             Signature 𝜎 ∈ 𝔹^{𝜆/4+ℓ⋅32⋅(1+bitlen(𝛾1 −1))+𝜔+𝑘}. <br>
 /// **Output**: Boolean
-// Note the M' is assembled here from provided elements, rather than by caller.
+// Note the caller assembles M' and passes the message representative µ (step 7, see `mu()`),
+// so that pure, pre-hash, internal and external-µ verification all share this function.
 // Further, a deserialized public key struct has a variety of pre-computed
 // elements ready-to-go.
 #[allow(
@@ -402,18 +439,14 @@ pub(crate) fn verify_internal<
     omega: i32,
     tau: i32,
     epk: &PublicKey<K, L>,
-    m: &[u8],
+    mu: &[u8; 64],
     sig: &[u8; SIG_LEN],
-    ctx: &[u8],
-    oid: &[u8],
-    phm: &[u8],
-    nist: bool,
 ) -> bool {
     //
     // 1: (ro, t_1) ← pkDecode(pk)  pull out pre-computed elements
     let PublicKey {
         rho,
-        tr,
+        tr: _,
         t1_d2_hat_mont,
     } = epk;
 
@@ -431,22 +464,10 @@ pub(crate) fn verify_internal<
     debug_assert!(infinity_norm(&z) <= gamma1, "Alg 8: i_norm out of range"); // Fuzz target
 
     // 6: tr ← H(pk, 64)
-    // --> extracted from public key pre-computes in step 1 above
+    // --> extracted from public key pre-computes, and used by the caller for µ
 
     // 7: 𝜇 ← (H(BytesToBits(tr)||𝑀′, 64))    ▷ Compute message representative µ
-    // Calculate mu based on which of the three different paths led us here
-    let mut h7 = if nist {
-        // 7a. NIST vectors are being applied to "internal" functions
-        h256_xof(&[tr, m])
-    } else if oid.is_empty() {
-        // 7b. From ML-DSA.Verify(): 5: 𝑀′ ← BytesToBits(IntegerToBytes(0,1) ∥ IntegerToBytes(|𝑐𝑡𝑥|,1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
-        h256_xof(&[tr, &[0u8], &[ctx.len().to_le_bytes()[0]], ctx, m])
-    } else {
-        // 7c. From HashML-DSA.Verify(): 18: 𝑀′ ← BytesToBits(IntegerToBytes(1,1) ∥ IntegerToBytes(|𝑐𝑡𝑥|,1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀 )
-        h256_xof(&[tr, &[1u8], &[ctx.len().to_le_bytes()[0]], ctx, oid, phm])
-    };
-    let mut mu = [0u8; 64];
-    h7.read(&mut mu);
+    // --> computed by the caller with `mu()` and passed in
 
     // 8: c ∈ 𝑅𝑞 ← SampleInBall(c_tilde_1)    ▷ Compute verifier’s challenge from c_tilde
     let c: R = sample_in_ball::<false>(tau, &c_tilde); // CTEST is always false (as no CT guarantees)
@@ -480,7 +501,7 @@ pub(crate) fn verify_internal<
     // 12: c_tilde_′ ← H(µ || w1Encode(w′_1), λ/4)     ▷ Hash it; this should match c_tilde
     let mut tmp = [0u8; W1_LEN];
     w1_encode::<K>(gamma2, &wp_1, &mut tmp);
-    let mut h12 = h256_xof(&[&mu, &tmp]);
+    let mut h12 = h256_xof(&[mu, &tmp]);
     let mut c_tilde_p = [0u8; LAMBDA_DIV4];
     h12.read(&mut c_tilde_p);
 
@@ -585,30 +606,16 @@ pub(crate) fn private_to_public_key<const K: usize, const L: usize>(
         }))
     }));
     // correct each coeff such that they are centered around 0
-    let s_2: [R; K] = core::array::from_fn(|k| {
-        R(core::array::from_fn(|n| {
-            if s_2[k].0[n] > (Q / 2) {
-                s_2[k].0[n] - Q
-            } else {
-                s_2[k].0[n]
-            }
-        }))
-    });
+    let s_2: [R; K] =
+        core::array::from_fn(|k| R(core::array::from_fn(|n| center_mod(s_2[k].0[n]))));
 
     let t_0: [R; K] = inv_ntt(&core::array::from_fn(|k| {
         T(core::array::from_fn(|n| {
             mont_reduce(i64::from(t_0_hat_mont[k].0[n]))
         }))
     }));
-    let sk_t_0: [R; K] = core::array::from_fn(|k| {
-        R(core::array::from_fn(|n| {
-            if t_0[k].0[n] > (Q / 2) {
-                t_0[k].0[n] - Q
-            } else {
-                t_0[k].0[n]
-            }
-        }))
-    });
+    let sk_t_0: [R; K] =
+        core::array::from_fn(|k| R(core::array::from_fn(|n| center_mod(t_0[k].0[n]))));
 
     // 5: t ← NTT−1(cap_a_hat ◦ NTT(s_1)) + s_2    ▷ Compute t = As1 + s2
     let t: [R; K] = {
@@ -692,45 +699,24 @@ pub(crate) fn encode_private<
         }))
     }));
     // correct each coeff such that they are centered around 0
-    let s_1: [R; L] = core::array::from_fn(|l| {
-        R(core::array::from_fn(|n| {
-            if s_1[l].0[n] > (Q / 2) {
-                s_1[l].0[n] - Q
-            } else {
-                s_1[l].0[n]
-            }
-        }))
-    });
+    let s_1: [R; L] =
+        core::array::from_fn(|l| R(core::array::from_fn(|n| center_mod(s_1[l].0[n]))));
 
     let s_2: [R; K] = inv_ntt(&core::array::from_fn(|k| {
         T(core::array::from_fn(|n| {
             mont_reduce(i64::from(s_hat_2_mont[k].0[n]))
         }))
     }));
-    let s_2: [R; K] = core::array::from_fn(|k| {
-        R(core::array::from_fn(|n| {
-            if s_2[k].0[n] > (Q / 2) {
-                s_2[k].0[n] - Q
-            } else {
-                s_2[k].0[n]
-            }
-        }))
-    });
+    let s_2: [R; K] =
+        core::array::from_fn(|k| R(core::array::from_fn(|n| center_mod(s_2[k].0[n]))));
 
     let t_0: [R; K] = inv_ntt(&core::array::from_fn(|k| {
         T(core::array::from_fn(|n| {
             mont_reduce(i64::from(t_hat_0_mont[k].0[n]))
         }))
     }));
-    let t_0: [R; K] = core::array::from_fn(|k| {
-        R(core::array::from_fn(|n| {
-            if t_0[k].0[n] > (Q / 2) {
-                t_0[k].0[n] - Q
-            } else {
-                t_0[k].0[n]
-            }
-        }))
-    });
+    let t_0: [R; K] =
+        core::array::from_fn(|k| R(core::array::from_fn(|n| center_mod(t_0[k].0[n]))));
     // Encode and return
     sk_encode::<K, L, SK_LEN>(ETA, rho, cap_k, tr, &s_1, &s_2, &t_0)
 }

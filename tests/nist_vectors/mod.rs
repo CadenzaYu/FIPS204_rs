@@ -97,33 +97,31 @@ fn test_siggen() {
             let sk_bytes = decode(test["sk"].as_str().unwrap()).unwrap();
             let message = decode(test["message"].as_str().unwrap()).unwrap();
             let sig_exp = decode(test["signature"].as_str().unwrap()).unwrap();
-            let seed = test["rnd"].as_str();
-            let seed = if seed.is_none() {
-                [0u8; 32]
-            } else {
-                decode(seed.unwrap()).unwrap().try_into().unwrap()
-            };
+            let hedged = test["rnd"].is_string();
             let mut rnd = TestRng::new();
-            rnd.push(&seed);
+            if hedged {
+                let seed: [u8; 32] = decode(test["rnd"].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                rnd.push(&seed);
+            }
 
             if test_group["parameterSet"] == "ML-DSA-44" {
                 let sk = <MlDsa44 as KeyGen>::PrivateKey::try_from(sk_bytes.as_slice()).unwrap();
-                //let sig_act = sk.try_sign_with_rng(&mut rnd, &message, &[]).unwrap();
-                let sig_act = MlDsa44::_internal_sign(&sk, &message, &[], seed).unwrap();
+                let sig_act = sk.sign_internal(&mut rnd, &message, hedged).unwrap();
                 assert_eq!(sig_exp, sig_act);
             }
 
             if test_group["parameterSet"] == "ML-DSA-65" {
                 let sk = <MlDsa65 as KeyGen>::PrivateKey::try_from(sk_bytes.as_slice()).unwrap();
-                //let sig_act = sk.try_sign_with_rng(&mut rnd, &message, &[]).unwrap();
-                let sig_act = MlDsa65::_internal_sign(&sk, &message, &[], seed).unwrap();
+                let sig_act = sk.sign_internal(&mut rnd, &message, hedged).unwrap();
                 assert_eq!(sig_exp, sig_act);
             }
 
             if test_group["parameterSet"] == "ML-DSA-87" {
                 let sk = <MlDsa87 as KeyGen>::PrivateKey::try_from(sk_bytes.as_slice()).unwrap();
-                //let sig_act = sk.try_sign_with_rng(&mut rnd, &message, &[]).unwrap();
-                let sig_act = MlDsa87::_internal_sign(&sk, &message, &[], seed).unwrap();
+                let sig_act = sk.sign_internal(&mut rnd, &message, hedged).unwrap();
                 assert_eq!(sig_exp, sig_act);
             }
         }
@@ -147,34 +145,19 @@ fn test_sigver() {
 
             if test_group["parameterSet"] == "ML-DSA-44" {
                 let pk = <MlDsa44 as KeyGen>::PublicKey::try_from(pk_bytes.as_slice()).unwrap();
-                let res = MlDsa44::_internal_verify(
-                    &pk,
-                    &message,
-                    &signature.clone().try_into().unwrap(),
-                    &[],
-                );
+                let res = pk.verify_internal(&message, &signature.clone().try_into().unwrap());
                 assert_eq!(res, test_passed);
             }
 
             if test_group["parameterSet"] == "ML-DSA-65" {
                 let pk = <MlDsa65 as KeyGen>::PublicKey::try_from(pk_bytes.as_slice()).unwrap();
-                let res = MlDsa65::_internal_verify(
-                    &pk,
-                    &message,
-                    &signature.clone().try_into().unwrap(),
-                    &[],
-                );
+                let res = pk.verify_internal(&message, &signature.clone().try_into().unwrap());
                 assert_eq!(res, test_passed);
             }
 
             if test_group["parameterSet"] == "ML-DSA-87" {
                 let pk = <MlDsa87 as KeyGen>::PublicKey::try_from(pk_bytes.as_slice()).unwrap();
-                let res = MlDsa87::_internal_verify(
-                    &pk,
-                    &message,
-                    &signature.clone().try_into().unwrap(),
-                    &[],
-                );
+                let res = pk.verify_internal(&message, &signature.clone().try_into().unwrap());
                 assert_eq!(res, test_passed);
             }
         }

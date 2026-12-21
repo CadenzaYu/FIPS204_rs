@@ -56,18 +56,35 @@ pub(crate) const fn partial_reduce64b(a: i64) -> i32 {
 // viewed as the 'number of Q' contained within `a` (with some rounding-down
 // error). So, increment these bits and then subtract off the corresponding
 // number of Q. The result is within (better than) -Q < res < Q.
+//
+// `partial_reduce32()`, `full_reduce32()` and `center_mod()` are given secret coefficients when
+// signing. They use wrapping arithmetic so that a release build with overflow checks on has no
+// overflow-check branch on those values. Nothing wraps for any input the `debug_assert!`s accept,
+// so the results are those of `+`, `-` and `*`. A build with debug assertions is not free of
+// such branches: the assertions themselves test the values.
 pub(crate) const fn partial_reduce32(a: i32) -> i32 {
     debug_assert!(a.abs() < 2_143_289_344, "partial_reduce32 input");
-    let x = (a + (1 << 22)) >> 23;
-    let res = a - x * Q;
+    let x = a.wrapping_add(1 << 22) >> 23;
+    let res = a.wrapping_sub(x.wrapping_mul(Q));
     debug_assert!(res.abs() < Q, "partial_reduce32 output");
     res
 }
 
-pub(crate) const fn full_reduce32(a: i32) -> i32 {
+/// All ones if `x` is negative, else zero.
+// The outer `black_box` stops LLVM turning `mask & c` into a select, which some targets compile to
+// a branch on `x`. The inner one stops it replacing the shift with a compare where it can bound
+// `x`. `black_box` is a hint and not a guarantee; the upstream CHANGELOG (fips204 0.5.1/0.5.2)
+// names the targets and compilers whose compiled code was checked.
+#[inline]
+pub(crate) fn neg_mask(x: i32) -> i32 {
+    core::hint::black_box(core::hint::black_box(x) >> 31)
+}
+
+// Not `const`: `neg_mask()` uses `black_box`, which is `const` only from Rust 1.86.
+pub(crate) fn full_reduce32(a: i32) -> i32 {
     debug_assert!(a.abs() < 2_143_289_344, "full_reduce32 input");
     let x = partial_reduce32(a); // puts us within better than -Q to +Q
-    let res = x + ((x >> 31) & Q); // add Q if negative
+    let res = x.wrapping_add(neg_mask(x) & Q); // add Q if negative
     debug_assert!(res < Q, "full_reduce32 output");
     res
 }
@@ -86,8 +103,8 @@ pub(crate) const fn bit_length(x: i32) -> usize {
 pub(crate) fn center_mod(m: i32) -> i32 {
     debug_assert!(m.abs() < 2_143_289_344, "center_mod input"); // for clarity; caught in full_reduce32
     let t = full_reduce32(m);
-    let over2 = (Q / 2) - t; // check if t is larger than Q/2
-    let res = t - ((over2 >> 31) & Q); // sub Q if over2 is negative
+    let over2 = (Q / 2).wrapping_sub(t); // check if t is larger than Q/2
+    let res = t.wrapping_sub(neg_mask(over2) & Q); // sub Q if over2 is negative
     debug_assert_eq!(m.rem_euclid(Q), res.rem_euclid(Q), "center_mod output");
     res
 }
@@ -132,15 +149,26 @@ pub(crate) fn to_mont<const L: usize>(vec_a: &[T; L]) -> [T; L] {
     })
 }
 
+/// The largest absolute value among the centered coefficients of `w`.
+// Signing calls this on `z`, `r0` and `c·t0`. Of these only an accepted `z` appears in the
+// signature; `r0`, `c·t0` and a rejected `z` are secret. So the absolute value and the maximum
+// are taken with masks, not with `.abs()` and `.max()`, which can compile to a branch on a
+// coefficient: `.abs()` does, on the sign, when overflow checks are on. The masks come from
+// `neg_mask()`, because a plain `>> 31` was also seen to compile to a branch on some targets.
 pub(crate) fn infinity_norm<const ROW: usize>(w: &[R; ROW]) -> i32 {
-    w.iter()
-        .flat_map(|row| row.0)
-        .map(|element| center_mod(element).abs())
-        // .max() might be non-CT on some targets. infinity_norm() is used in signature generation and
-        // verification; the values are ultimately revealed in the signature, so worst case is leaking
-        // which vector element failed. Not a problem since the whole thing is permutation-agnostic
-        .max()
-        .expect("infinity norm fails")
+    let mut max = 0i32;
+    for row in w {
+        for &element in &row.0 {
+            // `centered` is within [−Q/2, Q/2], and `abs` and `max` are within [0, Q/2], so
+            // neither subtraction can wrap
+            let centered = center_mod(element);
+            let sign = neg_mask(centered); // all ones if negative
+            let abs = (centered ^ sign).wrapping_sub(sign);
+            let max_is_less = neg_mask(max.wrapping_sub(abs)); // all ones if max < abs
+            max ^= (max ^ abs) & max_is_less;
+        }
+    }
+    max
 }
 
 /// # Algorithm 49: MontgomeryReduce(𝑎) on page 50.
@@ -184,6 +212,120 @@ pub(crate) static ZETA_TABLE_MONT: [i32; 256] = gen_zeta_table_mont();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `inv_ntt()` relies on this for every input it is given: the result is congruent modulo q
+    // and strictly inside (−q, q). Checked for every value up to 8·(q−1) in magnitude, about
+    // twice the largest sum a caller passes.
+    #[test]
+    fn partial_reduce32_on_every_inv_ntt_input() {
+        let top = 8 * (Q - 1);
+        let mut largest = 0;
+        for a in -top..=top {
+            let res = partial_reduce32(a);
+            assert!(
+                res.abs() < Q && (a - res) % Q == 0,
+                "partial_reduce32({a}) = {res}"
+            );
+            largest = largest.max(res.abs());
+        }
+        // about q/2, so the sums in `inv_ntt()` stay near half of what an i32 holds
+        assert_eq!(largest, 4_251_641);
+        assert_eq!(partial_reduce32(-62_914_560), -4_251_641);
+    }
+
+    // Private-key serialization and `get_public_key()` center the canonical coefficients that
+    // `inv_ntt()` returns with `center_mod()`; they used a comparison. Signing also passes
+    // negative values, so the whole of (−q, q) is checked against m mod± q (section 2.3).
+    #[test]
+    fn center_mod_centers_every_coefficient() {
+        for x in 0..Q {
+            assert_eq!(
+                center_mod(x),
+                if x > Q / 2 { x - Q } else { x },
+                "center_mod({x})"
+            );
+        }
+        for x in (1 - Q)..Q {
+            let canonical = x.rem_euclid(Q);
+            let centered = if canonical > Q / 2 {
+                canonical - Q
+            } else {
+                canonical
+            };
+            assert_eq!(center_mod(x), centered, "center_mod({x})");
+        }
+    }
+
+    // The masked loop in `infinity_norm()` against the iterator form it replaced
+    #[test]
+    fn infinity_norm_matches_the_iterator_maximum() {
+        const HALF: i32 = Q / 2;
+        fn check(w: &[R; 2]) {
+            let expected = w
+                .iter()
+                .flat_map(|row| row.0)
+                .map(|e| center_mod(e).abs())
+                .max();
+            assert_eq!(Some(infinity_norm(w)), expected);
+        }
+        let filled = |value: i32| [R([value; 256]), R([value; 256])];
+        let edges = [
+            0,
+            1,
+            -1,
+            HALF,
+            -HALF,
+            HALF + 1,
+            -HALF - 1,
+            Q - 1,
+            1 - Q,
+            Q,
+            -Q,
+        ];
+
+        for edge in edges {
+            // the same value everywhere: zeros, and ties across all 512 positions
+            check(&filled(edge));
+            // a single nonzero coefficient: first, last, and either side of the row boundary
+            for (row, n) in [(0, 0), (0, 255), (1, 0), (1, 255)] {
+                let mut w = filled(0);
+                w[row].0[n] = edge;
+                check(&w);
+            }
+        }
+        // the largest coefficient first, last and at both ends, over smaller values of either sign
+        for (largest, rest) in [
+            (HALF, 5),
+            (-HALF, 5),
+            (HALF, -5),
+            (-HALF, -HALF + 1),
+            (7, 7),
+        ] {
+            for ends in [[true, false], [false, true], [true, true]] {
+                let mut w = filled(rest);
+                if ends[0] {
+                    w[0].0[0] = largest;
+                }
+                if ends[1] {
+                    w[1].0[255] = largest;
+                }
+                check(&w);
+            }
+        }
+        // pseudo-random coefficients in (−q, q), as callers pass (xorshift64, fixed start)
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..2_000 {
+            let mut w = filled(0);
+            for coefficient in w.iter_mut().flat_map(|row| row.0.iter_mut()) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let offset = state % (2 * u64::from(Q.unsigned_abs()) - 1);
+                *coefficient = i32::try_from(offset).expect("below 2q") - (Q - 1);
+            }
+            check(&w);
+        }
+    }
 
     #[test]
     fn check_zeta() {
