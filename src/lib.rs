@@ -451,13 +451,14 @@ pub struct MlDsa<P: ParameterSet> {
 
 // ----- SUPPORT FOR THE NIST ACVP INTERNAL TEST GROUPS ---
 
+/// Hidden, semver-exempt hook for the NIST ACVP internal test groups; not part of the public API.
 /// Algorithm 7 `ML-DSA.Sign_internal(sk, 𝑀′, rnd)`: sign a caller-formatted 𝑀′.
 /// With `hedged` false, `rnd` is {0}^32 and `rng` is not used.
 ///
-/// Hidden from the docs and not part of [`crate::Signer`]. The NIST internal groups in
-/// `tests/nist_vectors` call this hook. `cargo test --test` does not set `cfg(test)` on this
-/// library, so the crate's tests enable the `acvp-internal` feature through a dev-dependency on
-/// the crate itself.
+/// The NIST internal groups in `tests/nist_vectors` call this hook. `cargo test --test` does not
+/// set `cfg(test)` on this library, so the crate's tests enable the `acvp-internal` feature
+/// through a dev-dependency on the crate itself. This feature is test-only and bypasses the public
+/// domain-separation formatting.
 ///
 /// # Errors
 /// Returns [`Error::RngFailure`] when the random number generator fails, or
@@ -546,6 +547,58 @@ impl<P: ParameterSet> KeyGen for MlDsa<P> {
 }
 
 // Implement the Signer traits for PrivateKey
+fn check_ctx(ctx: &[u8]) -> Result<(), Error> {
+    if ctx.len() > 255 {
+        Err(Error::CtxTooLong)
+    } else {
+        Ok(())
+    }
+}
+
+/// Build `mu` for ML-DSA.Sign (Algorithm 2) and sign with the given `rnd`.
+fn sign_with_rnd<P: ParameterSet>(
+    sk: &PrivateKey<P>,
+    message: &[u8],
+    ctx: &[u8],
+    rnd: &[u8; 32],
+) -> Result<P::Signature, Error> {
+    // 10: 𝑀 ′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
+    // Step 6 of Sign_internal is done here: µ ← H(BytesToBits(tr)||𝑀′, 64)
+    let mu = ml_dsa::mu(&[
+        P::private_key_tr(&sk.sk),
+        &[0u8],
+        &[ctx.len().to_le_bytes()[0]],
+        ctx,
+        message,
+    ]);
+
+    // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
+    P::sign_internal(&sk.sk, &mu, rnd)
+}
+
+/// Build `mu` for HashML-DSA.Sign (Algorithm 4) and sign with the given `rnd`.
+fn hash_sign_with_rnd<P: ParameterSet>(
+    sk: &PrivateKey<P>,
+    hash: &[u8],
+    ctx: &[u8],
+    hash_oid: &[u8],
+    rnd: &[u8; 32],
+) -> Result<P::Signature, Error> {
+    // 23: 𝑀 ′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀)
+    // Step 6 of Sign_internal is done here: µ ← H(BytesToBits(tr)||𝑀′, 64)
+    let mu = ml_dsa::mu(&[
+        P::private_key_tr(&sk.sk),
+        &[1u8],
+        &[ctx.len().to_le_bytes()[0]],
+        ctx,
+        hash_oid,
+        hash,
+    ]);
+
+    // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
+    P::sign_internal(&sk.sk, &mu, rnd)
+}
+
 impl<P: ParameterSet> Signer for PrivateKey<P> {
     type Signature = P::Signature;
     type PublicKey = PublicKey<P>;
@@ -556,41 +609,25 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         message: &[u8],
         ctx: &[u8],
     ) -> Result<Self::Signature, Error> {
-        // 1: if |ctx| > 255 then
-        // 2:   return ⊥    ▷ return an error indication if the context string is too long
-        // 3: end if
-        if ctx.len() > 255 {
-            return Err(Error::CtxTooLong);
-        }
+        check_ctx(ctx)?;
 
-        // 4:  (blank line in spec)
-
-        // 5: rnd ← 𝔹^{32}     ▷ for the optional deterministic variant, substitute rnd ← {0}^32
-        // 6: if rnd = NULL then
-        // 7:   return ⊥    ▷ return an error indication if random bit generation failed
-        // 8: end if
+        // 5: rnd ← 𝔹^{32}
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         rng.try_fill_bytes(&mut rnd[..])
             .map_err(|_| Error::RngFailure)?;
 
-        // 9:  (blank line in spec)
+        sign_with_rnd::<P>(self, message, ctx, &rnd)
+    }
 
-        // 10: 𝑀 ′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
-        // Note: step 6 of sign_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
-        let mu = ml_dsa::mu(&[
-            P::private_key_tr(&self.sk),
-            &[0u8],
-            &[ctx.len().to_le_bytes()[0]],
-            ctx,
-            message,
-        ]);
-
-        // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
-
-        // 12: return 𝜎
-        Ok(sig)
+    fn try_sign_with_seed(
+        &self,
+        seed: &[u8; 32],
+        message: &[u8],
+        ctx: &[u8],
+    ) -> Result<Self::Signature, Error> {
+        check_ctx(ctx)?;
+        sign_with_rnd::<P>(self, message, ctx, seed)
     }
 
     fn try_hash_sign_with_rng(
@@ -600,45 +637,29 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         ctx: &[u8],
         hash_oid: &[u8],
     ) -> Result<Self::Signature, Error> {
-        // 1: if |ctx| > 255 then
-        // 2:   return ⊥    ▷ return an error indication if the context string is too long
-        // 3: end if
-        if ctx.len() > 255 {
-            return Err(Error::CtxTooLong);
-        }
+        check_ctx(ctx)?;
         // The OID must be DER, and the digest must fit it. Checked before drawing randomness.
         check_pre_hash(hash, hash_oid)?;
 
-        // 4:  (blank line in spec)
-
-        // 5: rnd ← 𝔹^{32}     ▷ for the optional deterministic variant, substitute rnd ← {0}^32
-        // 6: if rnd = NULL then
-        // 7:   return ⊥    ▷ return an error indication if random bit generation failed
-        // 8: end if
+        // 5: rnd ← 𝔹^{32}
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         rng.try_fill_bytes(&mut rnd[..])
             .map_err(|_| Error::RngFailure)?;
 
-        // 9:  (blank line in spec)
-        // steps 10-22 are performed outside of this module
+        hash_sign_with_rnd::<P>(self, hash, ctx, hash_oid, &rnd)
+    }
 
-        // 23: 𝑀 ′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀 )
-        // Note: step 6 of sign_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
-        let mu = ml_dsa::mu(&[
-            P::private_key_tr(&self.sk),
-            &[1u8],
-            &[ctx.len().to_le_bytes()[0]],
-            ctx,
-            hash_oid,
-            hash,
-        ]);
-
-        // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
-
-        // 25: return 𝜎
-        Ok(sig)
+    fn try_hash_sign_with_seed(
+        &self,
+        seed: &[u8; 32],
+        hash: &[u8],
+        ctx: &[u8],
+        hash_oid: &[u8],
+    ) -> Result<Self::Signature, Error> {
+        check_ctx(ctx)?;
+        check_pre_hash(hash, hash_oid)?;
+        hash_sign_with_rnd::<P>(self, hash, ctx, hash_oid, seed)
     }
 
     fn get_public_key(&self) -> Self::PublicKey {

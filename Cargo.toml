@@ -15,8 +15,9 @@ rust-version = "1.85"
 [features]
 default = ["default-rng"]
 default-rng = ["rand_core/getrandom"]
-# Hooks (sign_internal, sign_mu, verify_internal, verify_mu) for the NIST ACVP internal test
-# groups; enabled by the crate's tests through the dev-dependency below
+# Test-only hooks (sign_internal, sign_mu, verify_internal, verify_mu) for the NIST ACVP internal
+# compliance test groups. Not part of the stable public API and not covered by semver.
+# Enabled by the crate's tests through the dev-dependency below.
 acvp-internal = []
 
 [dependencies]

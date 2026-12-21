@@ -149,9 +149,9 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
 - **`default-rng`** *(enabled by default)*: adds `KeyGen::try_keygen`, `Signer::try_sign` and
   `Signer::try_hash_sign`, which use `rand_core::OsRng`. Without it, use the `*_with_rng` methods
   or the `*_with_seed` methods.
-- **`acvp-internal`** *(disabled by default)*: exposes hidden hooks used by the crate's own NIST
-  ACVP internal test groups (`sign_internal`, `sign_mu`, `verify_internal`, `verify_mu`). Not a
-  stable public API.
+- **`acvp-internal`** *(disabled by default)*: exposes hidden hooks used only by the crate's own
+  NIST ACVP internal compliance tests (`sign_internal`, `sign_mu`, `verify_internal`,
+  `verify_mu`). Test-only and semver-exempt: not part of the public API.
 
 ## Upgrading from 1.x to 2.0.0
 
@@ -159,6 +159,9 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
   replaced by the digest + DER OID API shown in [HashML-DSA](#hashml-dsa); `pre_hash` replaces `Ph`.
 - **ParameterSet:** the public trait now exposes only the FIPS 204 parameter constants; its
   previous associated types and internal methods are private implementation details.
+- **Signer:** custom `Signer` implementations must now implement `try_sign_with_seed` and
+  `try_hash_sign_with_seed`; the built-in keys implement them directly without an RNG adapter.
+  The method signatures are unchanged.
 - **Errors:** fallible APIs now return the typed `fips204_rs::Error` enum instead of
   `&'static str`; match on its variants rather than comparing messages. `verify` and
   `hash_verify` still return `bool`.

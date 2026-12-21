@@ -1,8 +1,7 @@
 use crate::Error;
+use rand_core::CryptoRngCore;
 #[cfg(feature = "default-rng")]
 use rand_core::OsRng;
-use rand_core::{CryptoRng, CryptoRngCore, RngCore};
-use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// The `KeyGen` trait is implemented by the algorithm type of each security parameter set
 /// (for example [`crate::MlDsa44`]).
@@ -104,9 +103,7 @@ pub trait Signer {
         seed: &[u8; 32],
         message: &[u8],
         ctx: &[u8],
-    ) -> Result<Self::Signature, Error> {
-        self.try_sign_with_rng(&mut DummyRng { data: *seed }, message, ctx)
-    }
+    ) -> Result<Self::Signature, Error>;
     /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
     /// error if something went wrong. `hash` is `PH(M)` and `hash_oid` is the DER encoding of that
     /// pre-hash, including the tag and length. [`crate::pre_hash`] provides the NIST CSOR encodings,
@@ -176,41 +173,11 @@ pub trait Signer {
         hash: &[u8],
         ctx: &[u8],
         hash_oid: &[u8],
-    ) -> Result<Self::Signature, Error> {
-        self.try_hash_sign_with_rng(&mut DummyRng { data: *seed }, hash, ctx, hash_oid)
-    }
+    ) -> Result<Self::Signature, Error>;
     /// Retrieves the public key associated with this private/secret key
     #[must_use]
     fn get_public_key(&self) -> Self::PublicKey;
 }
-
-// This is for the deterministic signing functions; will be refactored more nicely
-// It holds a copy of the signing seed rnd, so it wipes itself on drop (FIPS 204 §3.6.3).
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct DummyRng {
-    data: [u8; 32],
-}
-
-impl RngCore for DummyRng {
-    fn next_u32(&mut self) -> u32 {
-        unimplemented!()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        unimplemented!()
-    }
-
-    fn fill_bytes(&mut self, _out: &mut [u8]) {
-        unimplemented!()
-    }
-
-    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), rand_core::Error> {
-        out.copy_from_slice(&self.data);
-        Ok(())
-    }
-}
-
-impl CryptoRng for DummyRng {}
 
 /// The Verifier trait is implemented for `PublicKey` on each of the security parameter sets.
 pub trait Verifier {
