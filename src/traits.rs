@@ -1,4 +1,5 @@
 use crate::helpers;
+use crate::Error;
 use crate::Q;
 #[cfg(feature = "default-rng")]
 use rand_core::OsRng;
@@ -23,10 +24,10 @@ pub trait KeyGen {
     /// (stored in the public key) are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails.
+    /// Returns [`Error::RngFailure`] when the random number generator fails.
     fn try_keygen_with_rng(
         rng: &mut impl CryptoRngCore,
-    ) -> Result<(Self::PublicKey, Self::PrivateKey), &'static str>;
+    ) -> Result<(Self::PublicKey, Self::PrivateKey), Error>;
     /// Generates a public and private key pair specific to this security parameter set.
     /// This function utilizes the **OS default** random number generator. Within one attempt,
     /// key generation avoids branches on secret data. Sampling `s_1` and `s_2` in FIPS 204
@@ -34,9 +35,9 @@ pub trait KeyGen {
     /// in the public key) are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails.
+    /// Returns [`Error::RngFailure`] when the random number generator fails.
     #[cfg(feature = "default-rng")]
-    fn try_keygen() -> Result<(Self::PublicKey, Self::PrivateKey), &'static str> {
+    fn try_keygen() -> Result<(Self::PublicKey, Self::PrivateKey), Error> {
         Self::try_keygen_with_rng(&mut OsRng)
     }
     /// Generates an public and private key key pair specific to this security parameter set
@@ -63,12 +64,12 @@ pub trait Signer {
     /// not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes,
-    /// or when signing exceeds the FIPS 204 Appendix C limit of 814 attempts, which only a malformed
-    /// private key reaches; propagates internal errors.
+    /// Returns [`Error::RngFailure`] when the random number generator fails, [`Error::CtxTooLong`]
+    /// when `ctx` is longer than 255 bytes, or [`Error::TooManyAttempts`] when signing exceeds the
+    /// FIPS 204 Appendix C limit of 814 attempts (only a malformed private key reaches this).
     ///
     #[cfg(feature = "default-rng")]
-    fn try_sign(&self, message: &[u8], ctx: &[u8]) -> Result<Self::Signature, &'static str> {
+    fn try_sign(&self, message: &[u8], ctx: &[u8]) -> Result<Self::Signature, Error> {
         self.try_sign_with_rng(&mut OsRng, message, ctx)
     }
     /// Attempt to sign the given message, returning a digital signature on success, or an error if
@@ -79,15 +80,15 @@ pub trait Signer {
     /// are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails or the `ctx` is longer than 255 bytes,
-    /// or when signing exceeds the FIPS 204 Appendix C limit of 814 attempts, which only a malformed
-    /// private key reaches; propagates internal errors.
+    /// Returns [`Error::RngFailure`] when the random number generator fails, [`Error::CtxTooLong`]
+    /// when `ctx` is longer than 255 bytes, or [`Error::TooManyAttempts`] when signing exceeds the
+    /// FIPS 204 Appendix C limit of 814 attempts (only a malformed private key reaches this).
     fn try_sign_with_rng(
         &self,
         rng: &mut impl CryptoRngCore,
         message: &[u8],
         ctx: &[u8],
-    ) -> Result<Self::Signature, &'static str>;
+    ) -> Result<Self::Signature, Error>;
     /// Attempt to sign the given message, returning a digital signature on success, or an error if
     /// something went wrong. The 32-byte `seed` is used directly as the per-signature randomness
     /// `rnd` (FIPS 204 Algorithm 2): an all-zero seed selects the deterministic variant, while any
@@ -97,15 +98,15 @@ pub trait Signer {
     /// not constant. `rho`, stored in the public key, is not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the `ctx` is longer than 255 bytes, or when signing exceeds the
-    /// FIPS 204 Appendix C limit of 814 attempts, which only a malformed private key reaches;
-    /// propagates internal errors.
+    /// Returns [`Error::CtxTooLong`] when `ctx` is longer than 255 bytes, or
+    /// [`Error::TooManyAttempts`] when signing exceeds the FIPS 204 Appendix C limit of 814
+    /// attempts (only a malformed private key reaches this).
     fn try_sign_with_seed(
         &self,
         seed: &[u8; 32],
         message: &[u8],
         ctx: &[u8],
-    ) -> Result<Self::Signature, &'static str> {
+    ) -> Result<Self::Signature, Error> {
         self.try_sign_with_rng(&mut DummyRng { data: *seed }, message, ctx)
     }
     /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
@@ -118,17 +119,18 @@ pub trait Signer {
     /// `rho` (stored in the public key) are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails, the `ctx` is longer than 255 bytes,
-    /// `hash_oid` is not a DER-encoded OID, `hash` is not the output length of a [`crate::pre_hash`]
-    /// OID or is longer than 1024 bytes, or signing exceeds its attempt limit; propagates internal
-    /// errors.
+    /// Returns [`Error::RngFailure`] when the random number generator fails, [`Error::CtxTooLong`]
+    /// when `ctx` is longer than 255 bytes, [`Error::InvalidPreHashOid`] when `hash_oid` is empty
+    /// or not a DER-encoded OID, [`Error::InvalidPreHashDigest`] when `hash` is not the output
+    /// length of a [`crate::pre_hash`] OID or is longer than 1024 bytes, or
+    /// [`Error::TooManyAttempts`] when signing exceeds its attempt limit.
     #[cfg(feature = "default-rng")]
     fn try_hash_sign(
         &self,
         hash: &[u8],
         ctx: &[u8],
         hash_oid: &[u8],
-    ) -> Result<Self::Signature, &'static str> {
+    ) -> Result<Self::Signature, Error> {
         self.try_hash_sign_with_rng(&mut OsRng, hash, ctx, hash_oid)
     }
     /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
@@ -141,17 +143,18 @@ pub trait Signer {
     /// and `rho` (stored in the public key) are not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails, the `ctx` is longer than 255 bytes,
-    /// `hash_oid` is not a DER-encoded OID, `hash` is not the output length of a [`crate::pre_hash`]
-    /// OID or is longer than 1024 bytes, or signing exceeds its attempt limit; propagates internal
-    /// errors.
+    /// Returns [`Error::RngFailure`] when the random number generator fails, [`Error::CtxTooLong`]
+    /// when `ctx` is longer than 255 bytes, [`Error::InvalidPreHashOid`] when `hash_oid` is empty
+    /// or not a DER-encoded OID, [`Error::InvalidPreHashDigest`] when `hash` is not the output
+    /// length of a [`crate::pre_hash`] OID or is longer than 1024 bytes, or
+    /// [`Error::TooManyAttempts`] when signing exceeds its attempt limit.
     fn try_hash_sign_with_rng(
         &self,
         rng: &mut impl CryptoRngCore,
         hash: &[u8],
         ctx: &[u8],
         hash_oid: &[u8],
-    ) -> Result<Self::Signature, &'static str>;
+    ) -> Result<Self::Signature, Error>;
     /// Attempt to sign a precomputed digest, returning a HashML-DSA signature on success, or an
     /// error if something went wrong. `hash` is `PH(M)` and `hash_oid` is the DER encoding of that
     /// pre-hash, including the tag and length. [`crate::pre_hash`] provides the NIST CSOR encodings,
@@ -164,16 +167,18 @@ pub trait Signer {
     /// `rho`, stored in the public key, is not treated as secret.
     ///
     /// # Errors
-    /// Returns an error when the `ctx` is longer than 255 bytes, `hash_oid` is not a DER-encoded OID,
-    /// `hash` is not the output length of a [`crate::pre_hash`] OID or is longer than 1024 bytes, or
-    /// signing exceeds its attempt limit; propagates internal errors.
+    /// Returns [`Error::CtxTooLong`] when `ctx` is longer than 255 bytes,
+    /// [`Error::InvalidPreHashOid`] when `hash_oid` is empty or not a DER-encoded OID,
+    /// [`Error::InvalidPreHashDigest`] when `hash` is not the output length of a
+    /// [`crate::pre_hash`] OID or is longer than 1024 bytes, or [`Error::TooManyAttempts`] when
+    /// signing exceeds its attempt limit.
     fn try_hash_sign_with_seed(
         &self,
         seed: &[u8; 32],
         hash: &[u8],
         ctx: &[u8],
         hash_oid: &[u8],
-    ) -> Result<Self::Signature, &'static str> {
+    ) -> Result<Self::Signature, Error> {
         self.try_hash_sign_with_rng(&mut DummyRng { data: *seed }, hash, ctx, hash_oid)
     }
     /// Retrieves the public key associated with this private/secret key
@@ -256,8 +261,8 @@ pub trait SerDes {
     /// Consumes a byte array of fixed-size specific to the struct being deserialized; performs validation.
     ///
     /// # Errors
-    /// Returns an error on malformed input.
-    fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, &'static str>
+    /// Returns [`Error::InvalidPublicKey`] or [`Error::InvalidPrivateKey`] on malformed input.
+    fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error>
     where
         Self: Sized;
 }
@@ -311,7 +316,7 @@ pub trait ParameterSet {
     ///             private key, `sk ∈ B^{32+32+64+32·((ℓ+k)·bitlen(2·η)+d·k)}`
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails.
+    /// Returns [`Error::RngFailure`] when the random number generator fails.
     fn key_gen(
         rng: &mut impl CryptoRngCore,
     ) -> Result<(Self::PublicKey, Self::PrivateKey), &'static str>;

@@ -1,6 +1,6 @@
 // Negative tests for input checking.
 use fips204_rs::pre_hash;
-use fips204_rs::{KeyGen, MlDsa44, MlDsa65, MlDsa87, SerDes, Signer, Verifier};
+use fips204_rs::{Error, KeyGen, MlDsa44, MlDsa65, MlDsa87, SerDes, Signer, Verifier};
 
 // Sets coefficient j of polynomial `poly` of s1 || s2 in a serialized private key. skEncode stores
 // each coefficient x as η − x in c = bitlen(2η) bits, low bits first, after ρ || K || tr.
@@ -42,7 +42,7 @@ macro_rules! s_range_test {
                     let mut bytes = sk_bytes;
                     set_s(&mut bytes, c, poly, j, field);
                     let res = <$set as KeyGen>::PrivateKey::try_from_bytes(&bytes);
-                    assert_eq!(res.err(), Some("Alg 25: s1 or s2 out of range"));
+                    assert_eq!(res.err(), Some(Error::InvalidPrivateKey));
                 }
             }
         }
@@ -81,11 +81,11 @@ fn sign_attempt_limit_44() {
     seed[..4].copy_from_slice(&12u32.to_le_bytes());
     assert_eq!(
         sk.try_sign_with_seed(&seed, b"m", &[]).err(),
-        Some("ML-DSA.Sign: too many attempts")
+        Some(Error::TooManyAttempts)
     );
     let digest = [5u8; 32];
     let res = sk.try_hash_sign_with_seed(&seed, &digest, &[], &pre_hash::SHA2_256);
-    assert!(res.is_ok() || res.err() == Some("ML-DSA.Sign: too many attempts"));
+    assert!(res.is_ok() || res.err() == Some(Error::TooManyAttempts));
 }
 
 // HashML-DSA takes the digest, not the message. For a `pre_hash` OID the digest must have that
@@ -121,16 +121,18 @@ fn hash_sign_digest_and_oid_checks_44() {
             assert_eq!(
                 sk.try_hash_sign_with_seed(&seed, &digest[..bad_len], ctx, oid)
                     .err(),
-                Some("HashML-DSA.Sign: digest length does not match the OID")
+                Some(Error::InvalidPreHashDigest)
             );
             assert!(!pk.hash_verify(&digest[..bad_len], &sig, ctx, oid));
         }
     }
 
     // A message where the digest belongs (the 1.x API hashed the message itself)
-    assert!(sk
-        .try_hash_sign_with_seed(&seed, b"hello", ctx, &pre_hash::SHA2_256)
-        .is_err());
+    assert_eq!(
+        sk.try_hash_sign_with_seed(&seed, b"hello", ctx, &pre_hash::SHA2_256)
+            .err(),
+        Some(Error::InvalidPreHashDigest)
+    );
 
     // OIDs that are empty or not DER
     let digest = [7u8; 32];
@@ -139,7 +141,7 @@ fn hash_sign_digest_and_oid_checks_44() {
         .unwrap();
     assert_eq!(
         sk.try_hash_sign_with_seed(&seed, &digest, ctx, &[]).err(),
-        Some("HashML-DSA.Sign: OID is empty")
+        Some(Error::InvalidPreHashOid)
     );
     for oid in [
         &[0xffu8][..],
@@ -150,7 +152,7 @@ fn hash_sign_digest_and_oid_checks_44() {
     ] {
         assert_eq!(
             sk.try_hash_sign_with_seed(&seed, &digest, ctx, oid).err(),
-            Some("HashML-DSA.Sign: OID is not DER encoded")
+            Some(Error::InvalidPreHashOid)
         );
         assert!(!pk.hash_verify(&digest, &sig, ctx, oid));
     }
@@ -169,7 +171,45 @@ fn hash_sign_digest_and_oid_checks_44() {
             .unwrap();
         assert!(pk.hash_verify(&digest, &sig, ctx, &other_oid));
     }
-    assert!(sk
-        .try_hash_sign_with_seed(&seed, &[9u8; 1025], ctx, &other_oid)
-        .is_err());
+    assert_eq!(
+        sk.try_hash_sign_with_seed(&seed, &[9u8; 1025], ctx, &other_oid)
+            .err(),
+        Some(Error::InvalidPreHashDigest)
+    );
+}
+
+// Decoding slices of the wrong length reports InvalidLength, and over-long contexts report
+// CtxTooLong, without consuming randomness.
+#[test]
+fn typed_error_variants_44() {
+    let (pk, sk) = MlDsa44::keygen_from_seed(&[1u8; 32]);
+    let short_pk = [0u8; 1311];
+    let long_sk = [0u8; 2561];
+    assert_eq!(
+        <MlDsa44 as KeyGen>::PublicKey::try_from(&short_pk[..]).err(),
+        Some(Error::InvalidLength)
+    );
+    assert_eq!(
+        <MlDsa44 as KeyGen>::PrivateKey::try_from(&long_sk[..]).err(),
+        Some(Error::InvalidLength)
+    );
+    assert!(<MlDsa44 as KeyGen>::PublicKey::try_from(pk.clone().into_bytes().as_slice()).is_ok());
+    assert!(<MlDsa44 as KeyGen>::PrivateKey::try_from(sk.clone().into_bytes().as_slice()).is_ok());
+
+    let msg = b"msg";
+    let sig = sk.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
+    assert!(pk.verify(msg, &sig, &[]));
+    assert_eq!(
+        sk.try_sign_with_seed(&[0u8; 32], msg, &[0u8; 256]).err(),
+        Some(Error::CtxTooLong)
+    );
+    assert_eq!(
+        sk.try_hash_sign_with_seed(&[0u8; 32], &[0u8; 32], &[0u8; 256], &pre_hash::SHA2_256)
+            .err(),
+        Some(Error::CtxTooLong)
+    );
+    assert_eq!(
+        format!("{}", Error::InvalidLength),
+        "input has the wrong length"
+    );
 }

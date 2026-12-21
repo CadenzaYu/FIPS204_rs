@@ -61,11 +61,15 @@
 //!
 //! # Errors
 //!
-//! The fallible methods return `Err` for an RNG failure, a context string longer than
-//! 255 bytes, an invalid pre-hash OID or digest length, or (for signing) more than 814
-//! rejected attempts (FIPS 204 Appendix C). [`Verifier::verify`] and
-//! [`Verifier::hash_verify`] return `false` for invalid inputs or signatures. Deserializing a
-//! private key also rejects `s1` or `s2` coefficients outside `[−η, η]`.
+//! The fallible methods return a typed [`Error`]: [`Error::RngFailure`] when an RNG fails,
+//! [`Error::CtxTooLong`] for a context string longer than 255 bytes,
+//! [`Error::InvalidPreHashOid`] / [`Error::InvalidPreHashDigest`] for invalid HashML-DSA
+//! inputs, [`Error::TooManyAttempts`] after the FIPS 204 Appendix C limit of 814 rejected
+//! attempts, [`Error::InvalidLength`] for a byte slice of the wrong key length, and
+//! [`Error::InvalidPublicKey`] / [`Error::InvalidPrivateKey`] for malformed encodings (for
+//! private keys, `s1` or `s2` coefficients outside `[−η, η]` are also rejected).
+//! [`Verifier::verify`] and [`Verifier::hash_verify`] return `false` for invalid inputs or
+//! signatures instead.
 //!
 //! # Security
 //!
@@ -134,6 +138,7 @@ use rand_core::CryptoRngCore;
 
 mod conversion;
 mod encodings;
+mod error;
 mod hashing;
 mod helpers;
 mod high_low;
@@ -142,6 +147,7 @@ mod ntt;
 mod traits;
 mod types;
 
+pub use error::Error;
 use traits::ParameterSet;
 pub use traits::{KeyGen, SerDes, Signer, Verifier};
 pub use types::pre_hash;
@@ -155,24 +161,21 @@ const MAX_PREHASH_LEN: usize = 1024;
 /// OID ends and the digest begins. For an OID in [`pre_hash`], `hash` must be exactly as long as
 /// that function's output: the library does not hash, so this catches a message passed where its
 /// digest belongs. Any other OID takes a digest of up to 1024 bytes.
-fn check_pre_hash(hash: &[u8], hash_oid: &[u8]) -> Result<(), &'static str> {
-    helpers::ensure!(!hash_oid.is_empty(), "HashML-DSA.Sign: OID is empty");
-    helpers::ensure!(
-        hash_oid.len() >= 3
-            && hash_oid[0] == 0x06
-            && hash_oid[1] < 0x80
-            && usize::from(hash_oid[1]) == hash_oid.len() - 2,
-        "HashML-DSA.Sign: OID is not DER encoded"
-    );
-    helpers::ensure!(
-        hash.len() <= MAX_PREHASH_LEN,
-        "Hash of message is too long, should not be more than 1KiB"
-    );
+fn check_pre_hash(hash: &[u8], hash_oid: &[u8]) -> Result<(), Error> {
+    if hash_oid.len() < 3
+        || hash_oid[0] != 0x06
+        || hash_oid[1] >= 0x80
+        || usize::from(hash_oid[1]) != hash_oid.len() - 2
+    {
+        return Err(Error::InvalidPreHashOid);
+    }
+    if hash.len() > MAX_PREHASH_LEN {
+        return Err(Error::InvalidPreHashDigest);
+    }
     if let Some(len) = pre_hash::digest_len(hash_oid) {
-        helpers::ensure!(
-            hash.len() == len,
-            "HashML-DSA.Sign: digest length does not match the OID"
-        );
+        if hash.len() != len {
+            return Err(Error::InvalidPreHashDigest);
+        }
     }
     Ok(())
 }
@@ -437,8 +440,8 @@ pub struct MlDsa<P: ParameterSet> {
 /// the crate itself.
 ///
 /// # Errors
-/// Returns an error when the random number generator fails, or after the FIPS 204 Appendix C
-/// limit of 814 rejected attempts.
+/// Returns [`Error::RngFailure`] when the random number generator fails, or
+/// [`Error::TooManyAttempts`] after the FIPS 204 Appendix C limit of 814 rejected attempts.
 #[cfg(feature = "acvp-internal")]
 impl<P: ParameterSet> PrivateKey<P> {
     #[deprecated = "Hook for the NIST ACVP internal test groups; do not use elsewhere"]
@@ -448,7 +451,7 @@ impl<P: ParameterSet> PrivateKey<P> {
         rng: &mut impl CryptoRngCore,
         m: &[u8],
         hedged: bool,
-    ) -> Result<P::Signature, &'static str> {
+    ) -> Result<P::Signature, Error> {
         // 6: µ ← H(BytesToBits(tr)||𝑀′, 64)
         let mu = ml_dsa::mu(&[P::private_key_tr(&self.sk), m]);
         #[allow(deprecated)]
@@ -459,8 +462,8 @@ impl<P: ParameterSet> PrivateKey<P> {
     /// (the NIST `externalMu` groups). See [`PrivateKey::sign_internal`].
     ///
     /// # Errors
-    /// Returns an error when the random number generator fails, or after the FIPS 204 Appendix C
-    /// limit of 814 rejected attempts.
+    /// Returns [`Error::RngFailure`] when the random number generator fails, or
+    /// [`Error::TooManyAttempts`] after the FIPS 204 Appendix C limit of 814 rejected attempts.
     #[deprecated = "Hook for the NIST ACVP internal test groups; do not use elsewhere"]
     #[doc(hidden)]
     pub fn sign_mu(
@@ -468,14 +471,14 @@ impl<P: ParameterSet> PrivateKey<P> {
         rng: &mut impl CryptoRngCore,
         mu: &[u8; 64],
         hedged: bool,
-    ) -> Result<P::Signature, &'static str> {
+    ) -> Result<P::Signature, Error> {
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         if hedged {
             rng.try_fill_bytes(&mut rnd[..])
-                .map_err(|_| "ML-DSA.Sign_internal: random number generator failed")?;
+                .map_err(|_| Error::RngFailure)?;
         }
-        P::sign_internal(&self.sk, mu, &rnd)
+        P::sign_internal(&self.sk, mu, &rnd).map_err(|_| Error::TooManyAttempts)
     }
 }
 
@@ -511,8 +514,8 @@ impl<P: ParameterSet> KeyGen for MlDsa<P> {
 
     fn try_keygen_with_rng(
         rng: &mut impl CryptoRngCore,
-    ) -> Result<(Self::PublicKey, Self::PrivateKey), &'static str> {
-        let (pk, sk) = P::key_gen(rng)?;
+    ) -> Result<(Self::PublicKey, Self::PrivateKey), Error> {
+        let (pk, sk) = P::key_gen(rng).map_err(|_| Error::RngFailure)?;
         Ok((PublicKey { pk }, PrivateKey { sk }))
     }
 
@@ -532,11 +535,13 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         rng: &mut impl CryptoRngCore,
         message: &[u8],
         ctx: &[u8],
-    ) -> Result<Self::Signature, &'static str> {
+    ) -> Result<Self::Signature, Error> {
         // 1: if |ctx| > 255 then
         // 2:   return ⊥    ▷ return an error indication if the context string is too long
         // 3: end if
-        helpers::ensure!(ctx.len() < 256, "ML-DSA.Sign: ctx too long");
+        if ctx.len() > 255 {
+            return Err(Error::CtxTooLong);
+        }
 
         // 4:  (blank line in spec)
 
@@ -547,7 +552,7 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         rng.try_fill_bytes(&mut rnd[..])
-            .map_err(|_| "ML-DSA.Sign: random number generator failed")?;
+            .map_err(|_| Error::RngFailure)?;
 
         // 9:  (blank line in spec)
 
@@ -562,7 +567,7 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         ]);
 
         // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
+        let sig = P::sign_internal(&self.sk, &mu, &rnd).map_err(|_| Error::TooManyAttempts)?;
 
         // 12: return 𝜎
         Ok(sig)
@@ -574,11 +579,13 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         hash: &[u8],
         ctx: &[u8],
         hash_oid: &[u8],
-    ) -> Result<Self::Signature, &'static str> {
+    ) -> Result<Self::Signature, Error> {
         // 1: if |ctx| > 255 then
         // 2:   return ⊥    ▷ return an error indication if the context string is too long
         // 3: end if
-        helpers::ensure!(ctx.len() < 256, "HashML-DSA.Sign: ctx too long");
+        if ctx.len() > 255 {
+            return Err(Error::CtxTooLong);
+        }
         // The OID must be DER, and the digest must fit it. Checked before drawing randomness.
         check_pre_hash(hash, hash_oid)?;
 
@@ -591,7 +598,7 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         rng.try_fill_bytes(&mut rnd[..])
-            .map_err(|_| "HashML-DSA.Sign: random number generator failed")?;
+            .map_err(|_| Error::RngFailure)?;
 
         // 9:  (blank line in spec)
         // steps 10-22 are performed outside of this module
@@ -608,7 +615,7 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         ]);
 
         // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
+        let sig = P::sign_internal(&self.sk, &mu, &rnd).map_err(|_| Error::TooManyAttempts)?;
 
         // 25: return 𝜎
         Ok(sig)
@@ -686,8 +693,8 @@ impl<P: ParameterSet> SerDes for PublicKey<P> {
         P::encode_public(&self.pk)
     }
 
-    fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, &'static str> {
-        let pk = P::expand_public(ba)?;
+    fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error> {
+        let pk = P::expand_public(ba).map_err(|_| Error::InvalidPublicKey)?;
         Ok(PublicKey { pk })
     }
 }
@@ -699,27 +706,33 @@ impl<P: ParameterSet> SerDes for PrivateKey<P> {
         P::encode_private(&self.sk)
     }
 
-    fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, &'static str> {
-        let sk = P::expand_private(ba)?;
+    fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error> {
+        let sk = P::expand_private(ba).map_err(|_| Error::InvalidPrivateKey)?;
         Ok(PrivateKey { sk })
     }
 }
 
 // Implement TryFrom<&[u8]> for PublicKey and PrivateKey
 impl<P: ParameterSet> TryFrom<&[u8]> for PublicKey<P> {
-    type Error = &'static str;
+    type Error = Error;
 
     fn try_from(v: &[u8]) -> Result<Self, Self::Error> {
-        let pk = P::public_try_from(v)?;
+        if v.len() != P::PK_LEN {
+            return Err(Error::InvalidLength);
+        }
+        let pk = P::public_try_from(v).map_err(|_| Error::InvalidPublicKey)?;
         Ok(PublicKey { pk })
     }
 }
 
 impl<P: ParameterSet> TryFrom<&[u8]> for PrivateKey<P> {
-    type Error = &'static str;
+    type Error = Error;
 
     fn try_from(v: &[u8]) -> Result<Self, Self::Error> {
-        let sk = P::private_try_from(v)?;
+        if v.len() != P::SK_LEN {
+            return Err(Error::InvalidLength);
+        }
+        let sk = P::private_try_from(v).map_err(|_| Error::InvalidPrivateKey)?;
         Ok(PrivateKey { sk })
     }
 }
@@ -798,7 +811,10 @@ mod tests {
                     assert!(pk.verify(&message1, &sig, &[]));
                     assert!(!pk.verify(&message2, &sig, &[]));
                     assert!(!pk.verify(&message1, &sig, &[0u8; 257]));
-                    assert!(sk.try_sign(&message1, &[0u8; 257]).is_err());
+                    assert_eq!(
+                        sk.try_sign(&message1, &[0u8; 257]).err(),
+                        Some(Error::CtxTooLong)
+                    );
 
                     for ph in [SHA2_256, SHA2_512, SHAKE_128] {
                         let mut hash = [0u8; 64];
@@ -806,14 +822,23 @@ mod tests {
                         let sig = sk.try_hash_sign(&hash[0..hashlen], &[], &ph).unwrap();
                         let v = pk.hash_verify(&hash[0..hashlen], &sig, &[], &ph);
                         assert!(v);
-                        assert!(sk.try_hash_sign(&hash[0..hashlen], &[], &[]).is_err());
+                        assert_eq!(
+                            sk.try_hash_sign(&hash[0..hashlen], &[], &[]).err(),
+                            Some(Error::InvalidPreHashOid)
+                        );
                         assert!(!pk.hash_verify(&hash[0..hashlen], &sig, &[], &[]));
                         // a message where its digest belongs is caught for the known OIDs
-                        assert!(sk.try_hash_sign(&message1, &[], &ph).is_err());
+                        assert_eq!(
+                            sk.try_hash_sign(&message1, &[], &ph).err(),
+                            Some(Error::InvalidPreHashDigest)
+                        );
                         assert!(!pk.hash_verify(&message1, &sig, &[], &ph));
                     }
                     let too_long = [0u8; MAX_PREHASH_LEN + 1];
-                    assert!(sk.try_hash_sign(&too_long, &[], &SHA2_256).is_err());
+                    assert_eq!(
+                        sk.try_hash_sign(&too_long, &[], &SHA2_256).err(),
+                        Some(Error::InvalidPreHashDigest)
+                    );
                     assert!(!pk.hash_verify(&too_long, &sig, &[], &SHA2_256));
                     assert_eq!(pk.clone().into_bytes(), sk.get_public_key().into_bytes());
                 }
