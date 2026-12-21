@@ -6,9 +6,10 @@
 //!
 //! The crate is `no_std` and needs no allocator. It provides the three standard parameter
 //! sets as [`MlDsa44`], [`MlDsa65`] and [`MlDsa87`]; keys are [`PublicKey`] and
-//! [`PrivateKey`] values parameterized by a [`ParameterSet`], and implement [`Signer`],
-//! [`Verifier`] and [`SerDes`]. The sealed [`ParameterSet`] trait can be used as a bound
-//! in generic code.
+//! [`PrivateKey`] values parameterized by a [`ParameterSet`], implement [`Signer`],
+//! [`Verifier`] and [`SerDes`], and their signature type is named by [`Signature`]. The
+//! sealed [`ParameterSet`] trait exposes the public FIPS 204 parameter constants and can be
+//! used as a bound in generic code.
 //!
 //! The default `default-rng` feature adds the OS random number generator conveniences
 //! [`KeyGen::try_keygen`], [`Signer::try_sign`] and [`Signer::try_hash_sign`]. Without that
@@ -227,7 +228,13 @@ const fn check_parameter_set<P: ParameterSet>() {
 // largely a lightweight wrapper into the ml_dsa functions.
 macro_rules! functionality {
     () => {
-        // type
+        // hidden parameter-set constants
+        const BETA: i32 = Self::TAU * Self::ETA;
+        const LAMBDA_DIV4: usize = Self::LAMBDA / 4;
+        const W1_LEN: usize = 32 * Self::K * helpers::bit_length((Q - 1) / (2 * Self::GAMMA2) - 1);
+        const CTEST: bool = false; // When true, the logic goes into CT test mode
+
+        // types
         type PrivateKey = types::PrivateKey<{ Self::K }, { Self::L }>;
         type PublicKey = types::PublicKey<{ Self::K }, { Self::L }>;
         type Signature = [u8; Self::SIG_LEN];
@@ -351,7 +358,9 @@ impl ParameterSet for MlDsa44ParameterSet {
     const SK_LEN: usize = 2560;
     const PK_LEN: usize = 1312;
     const SIG_LEN: usize = 2420;
+}
 
+impl traits::sealed::Sealed for MlDsa44ParameterSet {
     functionality!();
 }
 
@@ -372,7 +381,9 @@ impl ParameterSet for MlDsa65ParameterSet {
     const SK_LEN: usize = 4032;
     const PK_LEN: usize = 1952;
     const SIG_LEN: usize = 3309;
+}
 
+impl traits::sealed::Sealed for MlDsa65ParameterSet {
     functionality!();
 }
 
@@ -393,9 +404,16 @@ impl ParameterSet for MlDsa87ParameterSet {
     const SK_LEN: usize = 4896;
     const PK_LEN: usize = 2592;
     const SIG_LEN: usize = 4627;
+}
 
+impl traits::sealed::Sealed for MlDsa87ParameterSet {
     functionality!();
 }
+
+/// The `Signature` type alias names the signature type for a given [`ParameterSet`].
+///
+/// For the built-in parameter sets this is a fixed-size `[u8; SIG_LEN]` array.
+pub type Signature<P> = <PrivateKey<P> as Signer>::Signature;
 
 // Evaluate the parameter table checks for each built-in parameter set at compile time.
 const _: () = check_parameter_set::<MlDsa44ParameterSet>();
@@ -403,14 +421,32 @@ const _: () = check_parameter_set::<MlDsa65ParameterSet>();
 const _: () = check_parameter_set::<MlDsa87ParameterSet>();
 
 /// The `PublicKey` struct is a container for a public key specific to a given `ParameterSet`.
-#[derive(Clone)]
 pub struct PublicKey<P: ParameterSet> {
-    pub(crate) pk: P::PublicKey,
+    pub(crate) pk: <P as traits::sealed::Sealed>::PublicKey,
 }
 /// The `PrivateKey` struct is a container for a private key specific to a given `ParameterSet`.
-#[derive(Clone)]
+///
+/// Serializing with [`SerDes::into_bytes`] consumes the key and wipes the expanded secret key in
+/// memory on drop, but the returned byte array is not wiped automatically. Prefer
+/// [`PrivateKey::into_zeroizing_bytes`] when serializing secret key material.
 pub struct PrivateKey<P: ParameterSet> {
-    pub(crate) sk: P::PrivateKey,
+    pub(crate) sk: <P as traits::sealed::Sealed>::PrivateKey,
+}
+
+impl<P: ParameterSet> Clone for PublicKey<P> {
+    fn clone(&self) -> Self {
+        Self {
+            pk: self.pk.clone(),
+        }
+    }
+}
+
+impl<P: ParameterSet> Clone for PrivateKey<P> {
+    fn clone(&self) -> Self {
+        Self {
+            sk: self.sk.clone(),
+        }
+    }
 }
 
 impl<P: ParameterSet> core::fmt::Debug for PublicKey<P> {
@@ -435,13 +471,14 @@ pub struct MlDsa<P: ParameterSet> {
 
 // ----- SUPPORT FOR THE NIST ACVP INTERNAL TEST GROUPS ---
 
+/// Hidden, semver-exempt hook for the NIST ACVP internal test groups; not part of the public API.
 /// Algorithm 7 `ML-DSA.Sign_internal(sk, 𝑀′, rnd)`: sign a caller-formatted 𝑀′.
 /// With `hedged` false, `rnd` is {0}^32 and `rng` is not used.
 ///
-/// Hidden from the docs and not part of [`crate::Signer`]. The NIST internal groups in
-/// `tests/nist_vectors` call this hook. `cargo test --test` does not set `cfg(test)` on this
-/// library, so the crate's tests enable the `acvp-internal` feature through a dev-dependency on
-/// the crate itself.
+/// The NIST internal groups in `tests/nist_vectors` call this hook. `cargo test --test` does not
+/// set `cfg(test)` on this library, so the crate's tests enable the `acvp-internal` feature
+/// through a dev-dependency on the crate itself. This feature is test-only and bypasses the public
+/// domain-separation formatting.
 ///
 /// # Errors
 /// Returns [`Error::RngFailure`] when the random number generator fails, or
@@ -530,6 +567,58 @@ impl<P: ParameterSet> KeyGen for MlDsa<P> {
 }
 
 // Implement the Signer traits for PrivateKey
+fn check_ctx(ctx: &[u8]) -> Result<(), Error> {
+    if ctx.len() > 255 {
+        Err(Error::CtxTooLong)
+    } else {
+        Ok(())
+    }
+}
+
+/// Build `mu` for ML-DSA.Sign (Algorithm 2) and sign with the given `rnd`.
+fn sign_with_rnd<P: ParameterSet>(
+    sk: &PrivateKey<P>,
+    message: &[u8],
+    ctx: &[u8],
+    rnd: &[u8; 32],
+) -> Result<P::Signature, Error> {
+    // 10: 𝑀 ′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
+    // Step 6 of Sign_internal is done here: µ ← H(BytesToBits(tr)||𝑀′, 64)
+    let mu = ml_dsa::mu(&[
+        P::private_key_tr(&sk.sk),
+        &[0u8],
+        &[ctx.len().to_le_bytes()[0]],
+        ctx,
+        message,
+    ]);
+
+    // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
+    P::sign_internal(&sk.sk, &mu, rnd)
+}
+
+/// Build `mu` for HashML-DSA.Sign (Algorithm 4) and sign with the given `rnd`.
+fn hash_sign_with_rnd<P: ParameterSet>(
+    sk: &PrivateKey<P>,
+    hash: &[u8],
+    ctx: &[u8],
+    hash_oid: &[u8],
+    rnd: &[u8; 32],
+) -> Result<P::Signature, Error> {
+    // 23: 𝑀 ′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀)
+    // Step 6 of Sign_internal is done here: µ ← H(BytesToBits(tr)||𝑀′, 64)
+    let mu = ml_dsa::mu(&[
+        P::private_key_tr(&sk.sk),
+        &[1u8],
+        &[ctx.len().to_le_bytes()[0]],
+        ctx,
+        hash_oid,
+        hash,
+    ]);
+
+    // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
+    P::sign_internal(&sk.sk, &mu, rnd)
+}
+
 impl<P: ParameterSet> Signer for PrivateKey<P> {
     type Signature = P::Signature;
     type PublicKey = PublicKey<P>;
@@ -540,41 +629,25 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         message: &[u8],
         ctx: &[u8],
     ) -> Result<Self::Signature, Error> {
-        // 1: if |ctx| > 255 then
-        // 2:   return ⊥    ▷ return an error indication if the context string is too long
-        // 3: end if
-        if ctx.len() > 255 {
-            return Err(Error::CtxTooLong);
-        }
+        check_ctx(ctx)?;
 
-        // 4:  (blank line in spec)
-
-        // 5: rnd ← 𝔹^{32}     ▷ for the optional deterministic variant, substitute rnd ← {0}^32
-        // 6: if rnd = NULL then
-        // 7:   return ⊥    ▷ return an error indication if random bit generation failed
-        // 8: end if
+        // 5: rnd ← 𝔹^{32}
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         rng.try_fill_bytes(&mut rnd[..])
             .map_err(|_| Error::RngFailure)?;
 
-        // 9:  (blank line in spec)
+        sign_with_rnd::<P>(self, message, ctx, &rnd)
+    }
 
-        // 10: 𝑀 ′ ← BytesToBits(IntegerToBytes(0, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥) ∥ 𝑀
-        // Note: step 6 of sign_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
-        let mu = ml_dsa::mu(&[
-            P::private_key_tr(&self.sk),
-            &[0u8],
-            &[ctx.len().to_le_bytes()[0]],
-            ctx,
-            message,
-        ]);
-
-        // 11: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
-
-        // 12: return 𝜎
-        Ok(sig)
+    fn try_sign_with_seed(
+        &self,
+        seed: &[u8; 32],
+        message: &[u8],
+        ctx: &[u8],
+    ) -> Result<Self::Signature, Error> {
+        check_ctx(ctx)?;
+        sign_with_rnd::<P>(self, message, ctx, seed)
     }
 
     fn try_hash_sign_with_rng(
@@ -584,45 +657,29 @@ impl<P: ParameterSet> Signer for PrivateKey<P> {
         ctx: &[u8],
         hash_oid: &[u8],
     ) -> Result<Self::Signature, Error> {
-        // 1: if |ctx| > 255 then
-        // 2:   return ⊥    ▷ return an error indication if the context string is too long
-        // 3: end if
-        if ctx.len() > 255 {
-            return Err(Error::CtxTooLong);
-        }
+        check_ctx(ctx)?;
         // The OID must be DER, and the digest must fit it. Checked before drawing randomness.
         check_pre_hash(hash, hash_oid)?;
 
-        // 4:  (blank line in spec)
-
-        // 5: rnd ← 𝔹^{32}     ▷ for the optional deterministic variant, substitute rnd ← {0}^32
-        // 6: if rnd = NULL then
-        // 7:   return ⊥    ▷ return an error indication if random bit generation failed
-        // 8: end if
+        // 5: rnd ← 𝔹^{32}
         // rnd is wiped when it goes out of scope (FIPS 204 §3.6.3)
         let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
         rng.try_fill_bytes(&mut rnd[..])
             .map_err(|_| Error::RngFailure)?;
 
-        // 9:  (blank line in spec)
-        // steps 10-22 are performed outside of this module
+        hash_sign_with_rnd::<P>(self, hash, ctx, hash_oid, &rnd)
+    }
 
-        // 23: 𝑀 ′ ← BytesToBits(IntegerToBytes(1, 1) ∥ IntegerToBytes(|𝑐𝑡𝑥|, 1) ∥ 𝑐𝑡𝑥 ∥ OID ∥ PH𝑀 )
-        // Note: step 6 of sign_internal() is done here, as µ ← H(BytesToBits(tr)||𝑀′, 64)
-        let mu = ml_dsa::mu(&[
-            P::private_key_tr(&self.sk),
-            &[1u8],
-            &[ctx.len().to_le_bytes()[0]],
-            ctx,
-            hash_oid,
-            hash,
-        ]);
-
-        // 24: 𝜎 ← ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑)
-        let sig = P::sign_internal(&self.sk, &mu, &rnd)?;
-
-        // 25: return 𝜎
-        Ok(sig)
+    fn try_hash_sign_with_seed(
+        &self,
+        seed: &[u8; 32],
+        hash: &[u8],
+        ctx: &[u8],
+        hash_oid: &[u8],
+    ) -> Result<Self::Signature, Error> {
+        check_ctx(ctx)?;
+        check_pre_hash(hash, hash_oid)?;
+        hash_sign_with_rnd::<P>(self, hash, ctx, hash_oid, seed)
     }
 
     fn get_public_key(&self) -> Self::PublicKey {
@@ -713,6 +770,17 @@ impl<P: ParameterSet> SerDes for PrivateKey<P> {
     fn try_from_bytes(ba: &Self::ByteArray) -> Result<Self, Error> {
         let sk = P::expand_private(ba)?;
         Ok(PrivateKey { sk })
+    }
+}
+
+impl<P: ParameterSet> PrivateKey<P> {
+    /// Consumes the private key and returns its encoded bytes wrapped in [`zeroize::Zeroizing`].
+    ///
+    /// The wrapper zeroizes the byte array when dropped. This only clears the returned buffer;
+    /// it cannot prevent copies made elsewhere by callers or intermediate transport.
+    #[must_use = "the returned bytes contain secret key material"]
+    pub fn into_zeroizing_bytes(self) -> zeroize::Zeroizing<<Self as SerDes>::ByteArray> {
+        zeroize::Zeroizing::new(self.into_bytes())
     }
 }
 

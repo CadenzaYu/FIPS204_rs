@@ -37,7 +37,9 @@
 
 The three sets share the same API; switching is a one-word change (`MlDsa44` -> `MlDsa65` -> `MlDsa87`).
 The parameter sets implement the sealed `ParameterSet` trait, so generic code can be written over
-`MlDsa<P>`, `PublicKey<P>` and `PrivateKey<P>`.
+`MlDsa<P>`, `PublicKey<P>` and `PrivateKey<P>`. The trait exposes only the public FIPS 204
+parameter constants; implementation details remain private. `Signature<P>` names the corresponding
+fixed-size signature array for generic code.
 
 ## Installation
 
@@ -72,9 +74,15 @@ assert!(pk.verify(message, &sig, ctx));
 
 // 4. Serialize and deserialize keys (fixed-size byte arrays, validated on deserialization).
 let pk_bytes = pk.clone().into_bytes(); // [u8; 1312]
-let sk_bytes = sk.clone().into_bytes(); // [u8; 2560]
 let pk2 = <MlDsa44 as KeyGen>::PublicKey::try_from_bytes(&pk_bytes).unwrap();
 assert!(pk2.verify(message, &sig, ctx));
+
+// Private key bytes are secret: consume the key when done and keep the bytes in a
+// zeroizing wrapper. This wipes the returned buffer on drop, but not any copies you make.
+let sk_bytes = sk.into_zeroizing_bytes(); // Zeroizing<[u8; 2560]>
+let sk2 = <MlDsa44 as KeyGen>::PrivateKey::try_from_bytes(&sk_bytes).unwrap();
+let sig2 = sk2.try_sign_with_seed(&[0u8; 32], message, ctx).unwrap();
+assert!(pk2.verify(message, &sig2, ctx));
 ```
 
 `sk.try_sign` and `pk.verify` take a context string of at most 255 bytes. For deterministic
@@ -123,6 +131,12 @@ when the OID or digest length is invalid.
 - **Secret wiping.** Seeds and signing randomness (`xi`, `rnd`), secret hash intermediates (`h2`,
   `rho_prime`) and rejection-sampling / mask buffers are wiped on drop (`Zeroizing`,
   `shake256_wiped`, `scrub_hash_stack`, and `sha3`'s `zeroize` feature), following FIPS 204 §3.6.3.
+- **Serialized private keys.** `SerDes::into_bytes` consumes the key and wipes the expanded
+  in-memory key on drop, but the returned byte array is not wiped automatically. Use
+  `PrivateKey::into_zeroizing_bytes` (returns `zeroize::Zeroizing<...>`) or wipe the bytes
+  explicitly after use. Input buffers passed to `try_from_bytes` or `TryFrom<&[u8]>` remain the
+  caller's responsibility. Wiping is best-effort: the crate cannot clear copies made outside the
+  returned value.
 - **No overflow on unreduced inputs.** `NTT−1` reduces its inputs with `partial_reduce32`, so
   unreduced coefficients cannot overflow an `i32` (`GHSA-qm6h-6xvj-x26r`).
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
@@ -136,14 +150,22 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
 - **`default-rng`** *(enabled by default)*: adds `KeyGen::try_keygen`, `Signer::try_sign` and
   `Signer::try_hash_sign`, which use `rand_core::OsRng`. Without it, use the `*_with_rng` methods
   or the `*_with_seed` methods.
-- **`acvp-internal`** *(disabled by default)*: exposes hidden hooks used by the crate's own NIST
-  ACVP internal test groups (`sign_internal`, `sign_mu`, `verify_internal`, `verify_mu`). Not a
-  stable public API.
+- **`acvp-internal`** *(disabled by default)*: exposes hidden hooks used only by the crate's own
+  NIST ACVP internal compliance tests (`sign_internal`, `sign_mu`, `verify_internal`,
+  `verify_mu`). Test-only and semver-exempt: not part of the public API.
 
 ## Upgrading from 1.x to 2.0.0
 
 - **HashML-DSA:** `Ph` and the old message-based `try_hash_sign*` / `hash_verify` signatures are
   replaced by the digest + DER OID API shown in [HashML-DSA](#hashml-dsa); `pre_hash` replaces `Ph`.
+- **ParameterSet:** the public trait now exposes only the FIPS 204 parameter constants; its
+  previous associated types and internal methods are private implementation details.
+- **Signer:** custom `Signer` implementations must now implement `try_sign_with_seed` and
+  `try_hash_sign_with_seed`; the built-in keys implement them directly without an RNG adapter.
+  The method signatures are unchanged.
+- **Trait bounds:** `Signer::Signature` and `Verifier::Signature` require `Clone + AsRef<[u8]>`,
+  and `SerDes::ByteArray` requires `AsRef<[u8]>`. Built-in implementations are unchanged, but
+  custom implementations must satisfy these bounds.
 - **Errors:** fallible APIs now return the typed `fips204_rs::Error` enum instead of
   `&'static str`; match on its variants rather than comparing messages. `verify` and
   `hash_verify` still return `bool`.
@@ -197,6 +219,21 @@ project by [Eric Schorn](<eschorn@integritychain.com>). Its low-level implementa
 upstream (currently 0.5.2), while this crate adds a different, object-oriented interface:
 parameter-set-generic key types that implement the signing, verification and serialization
 traits, with `MlDsa44` / `MlDsa65` / `MlDsa87` as entry points. Thanks to Eric Schorn.
+
+## Relationship to RustCrypto ml-dsa
+
+[RustCrypto's `ml-dsa`](https://github.com/RustCrypto/signatures/tree/master/ml-dsa) is a useful
+reference for ML-DSA API conventions in the Rust ecosystem, but this crate does not aim to be a
+drop-in replacement for it. `fips204_rs` keeps its own object-oriented API centered on
+`PrivateKey<P>` and `PublicKey<P>`, exposes the FIPS 204 context string and the HashML-DSA
+digest + OID interface directly, returns a typed `Error` enum, and keeps a `no_std` core with an
+MSRV of Rust 1.85.
+
+In particular, this crate does not implement the `signature` crate's `Signer` and `Verifier`
+traits, does not use RustCrypto's `SigningKey` / `VerifyingKey` names or seed-only private-key
+representation, and keeps internal signing hooks out of the stable API. If integration with the
+RustCrypto `signature` ecosystem is needed, a future 2.x release can add an optional adapter
+without changing the core API.
 
 ## Authors
 
