@@ -37,7 +37,8 @@
 
 The three sets share the same API; switching is a one-word change (`MlDsa44` -> `MlDsa65` -> `MlDsa87`).
 The parameter sets implement the sealed `ParameterSet` trait, so generic code can be written over
-`MlDsa<P>`, `PublicKey<P>` and `PrivateKey<P>`.
+`MlDsa<P>`, `PublicKey<P>` and `PrivateKey<P>`. The trait exposes only the public FIPS 204
+parameter constants; implementation details remain private.
 
 ## Installation
 
@@ -144,6 +145,8 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
 
 - **HashML-DSA:** `Ph` and the old message-based `try_hash_sign*` / `hash_verify` signatures are
   replaced by the digest + DER OID API shown in [HashML-DSA](#hashml-dsa); `pre_hash` replaces `Ph`.
+- **ParameterSet:** the public trait now exposes only the FIPS 204 parameter constants; its
+  previous associated types and internal methods are private implementation details.
 - **Errors:** fallible APIs now return the typed `fips204_rs::Error` enum instead of
   `&'static str`; match on its variants rather than comparing messages. `verify` and
   `hash_verify` still return `bool`.

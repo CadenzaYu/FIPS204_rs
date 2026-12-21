@@ -7,8 +7,8 @@
 //! The crate is `no_std` and needs no allocator. It provides the three standard parameter
 //! sets as [`MlDsa44`], [`MlDsa65`] and [`MlDsa87`]; keys are [`PublicKey`] and
 //! [`PrivateKey`] values parameterized by a [`ParameterSet`], and implement [`Signer`],
-//! [`Verifier`] and [`SerDes`]. The sealed [`ParameterSet`] trait can be used as a bound
-//! in generic code.
+//! [`Verifier`] and [`SerDes`]. The sealed [`ParameterSet`] trait exposes the public FIPS 204
+//! parameter constants and can be used as a bound in generic code.
 //!
 //! The default `default-rng` feature adds the OS random number generator conveniences
 //! [`KeyGen::try_keygen`], [`Signer::try_sign`] and [`Signer::try_hash_sign`]. Without that
@@ -227,7 +227,13 @@ const fn check_parameter_set<P: ParameterSet>() {
 // largely a lightweight wrapper into the ml_dsa functions.
 macro_rules! functionality {
     () => {
-        // type
+        // hidden parameter-set constants
+        const BETA: i32 = Self::TAU * Self::ETA;
+        const LAMBDA_DIV4: usize = Self::LAMBDA / 4;
+        const W1_LEN: usize = 32 * Self::K * helpers::bit_length((Q - 1) / (2 * Self::GAMMA2) - 1);
+        const CTEST: bool = false; // When true, the logic goes into CT test mode
+
+        // types
         type PrivateKey = types::PrivateKey<{ Self::K }, { Self::L }>;
         type PublicKey = types::PublicKey<{ Self::K }, { Self::L }>;
         type Signature = [u8; Self::SIG_LEN];
@@ -351,7 +357,9 @@ impl ParameterSet for MlDsa44ParameterSet {
     const SK_LEN: usize = 2560;
     const PK_LEN: usize = 1312;
     const SIG_LEN: usize = 2420;
+}
 
+impl traits::sealed::Sealed for MlDsa44ParameterSet {
     functionality!();
 }
 
@@ -372,7 +380,9 @@ impl ParameterSet for MlDsa65ParameterSet {
     const SK_LEN: usize = 4032;
     const PK_LEN: usize = 1952;
     const SIG_LEN: usize = 3309;
+}
 
+impl traits::sealed::Sealed for MlDsa65ParameterSet {
     functionality!();
 }
 
@@ -393,7 +403,9 @@ impl ParameterSet for MlDsa87ParameterSet {
     const SK_LEN: usize = 4896;
     const PK_LEN: usize = 2592;
     const SIG_LEN: usize = 4627;
+}
 
+impl traits::sealed::Sealed for MlDsa87ParameterSet {
     functionality!();
 }
 
@@ -405,12 +417,12 @@ const _: () = check_parameter_set::<MlDsa87ParameterSet>();
 /// The `PublicKey` struct is a container for a public key specific to a given `ParameterSet`.
 #[derive(Clone)]
 pub struct PublicKey<P: ParameterSet> {
-    pub(crate) pk: P::PublicKey,
+    pub(crate) pk: <P as traits::sealed::Sealed>::PublicKey,
 }
 /// The `PrivateKey` struct is a container for a private key specific to a given `ParameterSet`.
 #[derive(Clone)]
 pub struct PrivateKey<P: ParameterSet> {
-    pub(crate) sk: P::PrivateKey,
+    pub(crate) sk: <P as traits::sealed::Sealed>::PrivateKey,
 }
 
 impl<P: ParameterSet> core::fmt::Debug for PublicKey<P> {
