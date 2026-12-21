@@ -49,7 +49,7 @@ pub trait KeyGen {
 /// The Signer trait is implemented for the `PrivateKey` struct on each of the security parameter sets.
 pub trait Signer {
     /// The signature is specific to the chosen security parameter set, e.g., ml-dsa-44, ml-dsa-65 or ml-dsa-87
-    type Signature;
+    type Signature: Clone + AsRef<[u8]>;
     /// The public key that corresponds to the private/secret key
     type PublicKey;
 
@@ -183,7 +183,7 @@ pub trait Signer {
 pub trait Verifier {
     /// The signature is specific to the chosen security parameter set, e.g., ml-dsa-44, ml-dsa-65
     /// or ml-dsa-87
-    type Signature;
+    type Signature: Clone + AsRef<[u8]>;
 
     /// Verifies a digital signature on a message with respect to a `PublicKey`. As this function
     /// operates on purely public data, it does not provide constant-time assurances.
@@ -215,7 +215,7 @@ pub trait Verifier {
 /// (FIPS 204 section 7.2). Public key deserialization catches over-sized coefficients (for early detection).
 pub trait SerDes {
     /// The fixed-size byte array to be serialized or deserialized
-    type ByteArray;
+    type ByteArray: AsRef<[u8]>;
 
     /// Produces a byte array of fixed-size specific to the struct being serialized.
     ///
@@ -295,9 +295,9 @@ pub(crate) mod sealed {
 
         type PrivateKey: Clone + Send + Sync;
         type PublicKey: Clone + Send + Sync;
-        type Signature;
-        type PrivateKeyEncoded: zeroize::Zeroize;
-        type PublicKeyEncoded;
+        type Signature: Clone + AsRef<[u8]>;
+        type PrivateKeyEncoded: zeroize::Zeroize + AsRef<[u8]>;
+        type PublicKeyEncoded: AsRef<[u8]>;
 
         fn key_gen(
             rng: &mut impl CryptoRngCore,

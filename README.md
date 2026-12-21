@@ -38,7 +38,8 @@
 The three sets share the same API; switching is a one-word change (`MlDsa44` -> `MlDsa65` -> `MlDsa87`).
 The parameter sets implement the sealed `ParameterSet` trait, so generic code can be written over
 `MlDsa<P>`, `PublicKey<P>` and `PrivateKey<P>`. The trait exposes only the public FIPS 204
-parameter constants; implementation details remain private.
+parameter constants; implementation details remain private. `Signature<P>` names the corresponding
+fixed-size signature array for generic code.
 
 ## Installation
 
@@ -162,6 +163,9 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
 - **Signer:** custom `Signer` implementations must now implement `try_sign_with_seed` and
   `try_hash_sign_with_seed`; the built-in keys implement them directly without an RNG adapter.
   The method signatures are unchanged.
+- **Trait bounds:** `Signer::Signature` and `Verifier::Signature` require `Clone + AsRef<[u8]>`,
+  and `SerDes::ByteArray` requires `AsRef<[u8]>`. Built-in implementations are unchanged, but
+  custom implementations must satisfy these bounds.
 - **Errors:** fallible APIs now return the typed `fips204_rs::Error` enum instead of
   `&'static str`; match on its variants rather than comparing messages. `verify` and
   `hash_verify` still return `bool`.
@@ -215,6 +219,21 @@ project by [Eric Schorn](<eschorn@integritychain.com>). Its low-level implementa
 upstream (currently 0.5.2), while this crate adds a different, object-oriented interface:
 parameter-set-generic key types that implement the signing, verification and serialization
 traits, with `MlDsa44` / `MlDsa65` / `MlDsa87` as entry points. Thanks to Eric Schorn.
+
+## Relationship to RustCrypto ml-dsa
+
+[RustCrypto's `ml-dsa`](https://github.com/RustCrypto/signatures/tree/master/ml-dsa) is a useful
+reference for ML-DSA API conventions in the Rust ecosystem, but this crate does not aim to be a
+drop-in replacement for it. `fips204_rs` keeps its own object-oriented API centered on
+`PrivateKey<P>` and `PublicKey<P>`, exposes the FIPS 204 context string and the HashML-DSA
+digest + OID interface directly, returns a typed `Error` enum, and keeps a `no_std` core with an
+MSRV of Rust 1.85.
+
+In particular, this crate does not implement the `signature` crate's `Signer` and `Verifier`
+traits, does not use RustCrypto's `SigningKey` / `VerifyingKey` names or seed-only private-key
+representation, and keeps internal signing hooks out of the stable API. If integration with the
+RustCrypto `signature` ecosystem is needed, a future 2.x release can add an optional adapter
+without changing the core API.
 
 ## Authors
 

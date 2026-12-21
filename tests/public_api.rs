@@ -6,7 +6,8 @@
 
 use fips204_rs::{
     pre_hash, Error, KeyGen, MlDsa, MlDsa44, MlDsa44ParameterSet, MlDsa65, MlDsa65ParameterSet,
-    MlDsa87, MlDsa87ParameterSet, ParameterSet, PrivateKey, PublicKey, SerDes, Signer, Verifier,
+    MlDsa87, MlDsa87ParameterSet, ParameterSet, PrivateKey, PublicKey, SerDes, Signature, Signer,
+    Verifier,
 };
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -23,16 +24,30 @@ fn public_api_contract<P: ParameterSet>() {
 
     let (pk, sk) = MlDsa::<P>::keygen_from_seed(&key_seed);
 
+    // Keys can be cloned from generic code without an extra `P: Clone` bound.
+    let pk_clone = pk.clone();
+    let sk_clone = sk.clone();
+
     // Seed-based message signing and verification.
-    let sig = sk.try_sign_with_seed(&sign_seed, message, ctx).unwrap();
+    let sig: Signature<P> = sk.try_sign_with_seed(&sign_seed, message, ctx).unwrap();
+    let sig_bytes: &[u8] = sig.as_ref();
+    assert_eq!(sig_bytes.len(), P::SIG_LEN);
+    let sig_clone: Signature<P> = sk_clone
+        .try_sign_with_seed(&sign_seed, message, ctx)
+        .unwrap();
+    let sig_clone_bytes: &[u8] = sig_clone.as_ref();
+    assert_eq!(sig_bytes, sig_clone_bytes);
     assert!(pk.verify(message, &sig, ctx));
+    assert!(pk_clone.verify(message, &sig, ctx));
     assert!(!pk.verify(b"other message", &sig, ctx));
     assert!(!pk.verify(message, &sig, b"other ctx"));
 
     // Seed-based HashML-DSA signing and verification.
-    let hash_sig = sk
+    let hash_sig: Signature<P> = sk
         .try_hash_sign_with_seed(&sign_seed, &digest, ctx, &pre_hash::SHA2_256)
         .unwrap();
+    let hash_sig_bytes: &[u8] = hash_sig.as_ref();
+    assert_eq!(hash_sig_bytes.len(), P::SIG_LEN);
     assert!(pk.hash_verify(&digest, &hash_sig, ctx, &pre_hash::SHA2_256));
     assert!(!pk.hash_verify(&[0x5Au8; 32], &hash_sig, ctx, &pre_hash::SHA2_256));
     assert!(!pk.hash_verify(&digest, &hash_sig, b"other ctx", &pre_hash::SHA2_256));
@@ -58,10 +73,14 @@ fn public_api_contract<P: ParameterSet>() {
 
     // Serialization roundtrips through fixed-size arrays.
     let pk_bytes = pk.into_bytes();
+    let pk_bytes_slice: &[u8] = pk_bytes.as_ref();
+    assert_eq!(pk_bytes_slice.len(), P::PK_LEN);
     let pk = PublicKey::<P>::try_from_bytes(&pk_bytes).unwrap();
     assert!(pk.verify(message, &sig, ctx));
 
     let sk_bytes = sk.into_bytes();
+    let sk_bytes_slice: &[u8] = sk_bytes.as_ref();
+    assert_eq!(sk_bytes_slice.len(), P::SK_LEN);
     let sk = PrivateKey::<P>::try_from_bytes(&sk_bytes).unwrap();
     let sig2 = sk.try_sign_with_seed(&sign_seed, message, ctx).unwrap();
     assert!(pk.verify(message, &sig2, ctx));

@@ -6,9 +6,10 @@
 //!
 //! The crate is `no_std` and needs no allocator. It provides the three standard parameter
 //! sets as [`MlDsa44`], [`MlDsa65`] and [`MlDsa87`]; keys are [`PublicKey`] and
-//! [`PrivateKey`] values parameterized by a [`ParameterSet`], and implement [`Signer`],
-//! [`Verifier`] and [`SerDes`]. The sealed [`ParameterSet`] trait exposes the public FIPS 204
-//! parameter constants and can be used as a bound in generic code.
+//! [`PrivateKey`] values parameterized by a [`ParameterSet`], implement [`Signer`],
+//! [`Verifier`] and [`SerDes`], and their signature type is named by [`Signature`]. The
+//! sealed [`ParameterSet`] trait exposes the public FIPS 204 parameter constants and can be
+//! used as a bound in generic code.
 //!
 //! The default `default-rng` feature adds the OS random number generator conveniences
 //! [`KeyGen::try_keygen`], [`Signer::try_sign`] and [`Signer::try_hash_sign`]. Without that
@@ -409,13 +410,17 @@ impl traits::sealed::Sealed for MlDsa87ParameterSet {
     functionality!();
 }
 
+/// The `Signature` type alias names the signature type for a given [`ParameterSet`].
+///
+/// For the built-in parameter sets this is a fixed-size `[u8; SIG_LEN]` array.
+pub type Signature<P> = <PrivateKey<P> as Signer>::Signature;
+
 // Evaluate the parameter table checks for each built-in parameter set at compile time.
 const _: () = check_parameter_set::<MlDsa44ParameterSet>();
 const _: () = check_parameter_set::<MlDsa65ParameterSet>();
 const _: () = check_parameter_set::<MlDsa87ParameterSet>();
 
 /// The `PublicKey` struct is a container for a public key specific to a given `ParameterSet`.
-#[derive(Clone)]
 pub struct PublicKey<P: ParameterSet> {
     pub(crate) pk: <P as traits::sealed::Sealed>::PublicKey,
 }
@@ -424,9 +429,24 @@ pub struct PublicKey<P: ParameterSet> {
 /// Serializing with [`SerDes::into_bytes`] consumes the key and wipes the expanded secret key in
 /// memory on drop, but the returned byte array is not wiped automatically. Prefer
 /// [`PrivateKey::into_zeroizing_bytes`] when serializing secret key material.
-#[derive(Clone)]
 pub struct PrivateKey<P: ParameterSet> {
     pub(crate) sk: <P as traits::sealed::Sealed>::PrivateKey,
+}
+
+impl<P: ParameterSet> Clone for PublicKey<P> {
+    fn clone(&self) -> Self {
+        Self {
+            pk: self.pk.clone(),
+        }
+    }
+}
+
+impl<P: ParameterSet> Clone for PrivateKey<P> {
+    fn clone(&self) -> Self {
+        Self {
+            sk: self.sk.clone(),
+        }
+    }
 }
 
 impl<P: ParameterSet> core::fmt::Debug for PublicKey<P> {
