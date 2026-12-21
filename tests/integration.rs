@@ -1,6 +1,9 @@
 mod nist_vectors;
 
-use fips204_rs::{KeyGen, MlDsa44, SerDes, Signer, Verifier};
+use fips204_rs::{
+    KeyGen, MlDsa, MlDsa44, MlDsa44ParameterSet, MlDsa65ParameterSet, MlDsa87ParameterSet,
+    ParameterSet, SerDes, Signer, Verifier,
+};
 
 #[cfg(feature = "default-rng")]
 use rand_core::RngCore;
@@ -143,4 +146,17 @@ fn test_two_peer() {
     let pk2 = <MlDsa44 as KeyGen>::PublicKey::try_from_bytes(&pk_recv).unwrap();
     let v = pk2.verify(&msg_recv, &sig_recv, &[]); // Use the public to verify message signature
     assert!(v);
+}
+
+fn generic_roundtrip<P: ParameterSet>() {
+    let (pk, sk) = MlDsa::<P>::keygen_from_seed(&[0x2Au8; 32]);
+    let sig = sk.try_sign_with_seed(&[0u8; 32], b"msg", b"ctx").unwrap();
+    assert!(pk.verify(b"msg", &sig, b"ctx"));
+}
+
+#[test]
+fn generic_parameter_set_api() {
+    generic_roundtrip::<MlDsa44ParameterSet>();
+    generic_roundtrip::<MlDsa65ParameterSet>();
+    generic_roundtrip::<MlDsa87ParameterSet>();
 }

@@ -40,7 +40,7 @@ pub trait KeyGen {
     fn try_keygen() -> Result<(Self::PublicKey, Self::PrivateKey), Error> {
         Self::try_keygen_with_rng(&mut OsRng)
     }
-    /// Generates an public and private key key pair specific to this security parameter set
+    /// Generates a public and private key pair specific to this security parameter set
     /// based on a provided seed. <br>
     /// Within one attempt, key generation avoids branches on secret data. Sampling `s_1` and
     /// `s_2` in FIPS 204 `ExpandS` (Algorithm 33) may repeat. `rho`, stored in the public key,
@@ -267,9 +267,17 @@ pub trait SerDes {
         Self: Sized;
 }
 
-/// A `ParameterSet` captures the parameters that describe a particular instance of ML-DSA.  There
-/// are three variants, corresponding to three different security levels.
-pub trait ParameterSet {
+/// Parameters of a FIPS 204 ML-DSA parameter set.
+///
+/// This trait is sealed and implemented only by [`MlDsa44ParameterSet`](crate::MlDsa44ParameterSet),
+/// [`MlDsa65ParameterSet`](crate::MlDsa65ParameterSet) and
+/// [`MlDsa87ParameterSet`](crate::MlDsa87ParameterSet). Use it as a bound for code generic over
+/// [`MlDsa<P>`](crate::MlDsa), [`PublicKey<P>`](crate::PublicKey) or
+/// [`PrivateKey<P>`](crate::PrivateKey).
+///
+/// The documented constants are the public FIPS 204 parameter values; the remaining items are
+/// implementation details.
+pub trait ParameterSet: sealed::Sealed {
     /// Number of nonzero values in the polynomial c
     const TAU: i32;
     /// Collision strength of `c_tilde`, in bytes (lambda / 4 in the spec)
@@ -295,16 +303,25 @@ pub trait ParameterSet {
 
     // -
     /// Beta = Tau * Eta
+    #[doc(hidden)]
     const BETA: i32 = Self::TAU * Self::ETA;
+    #[doc(hidden)]
     const LAMBDA_DIV4: usize = Self::LAMBDA / 4;
+    #[doc(hidden)]
     const W1_LEN: usize = 32 * Self::K * helpers::bit_length((Q - 1) / (2 * Self::GAMMA2) - 1);
+    #[doc(hidden)]
     const CTEST: bool = false; // When true, the logic goes into CT test mode
 
     // ---- types -----
+    #[doc(hidden)]
     type PrivateKey;
+    #[doc(hidden)]
     type PublicKey;
+    #[doc(hidden)]
     type Signature;
+    #[doc(hidden)]
     type PrivateKeyEncoded;
+    #[doc(hidden)]
     type PublicKeyEncoded;
 
     // ---- fn -----
@@ -317,16 +334,15 @@ pub trait ParameterSet {
     ///
     /// # Errors
     /// Returns [`Error::RngFailure`] when the random number generator fails.
-    fn key_gen(
-        rng: &mut impl CryptoRngCore,
-    ) -> Result<(Self::PublicKey, Self::PrivateKey), &'static str>;
+    #[doc(hidden)]
+    fn key_gen(rng: &mut impl CryptoRngCore) -> Result<(Self::PublicKey, Self::PrivateKey), Error>;
     /// # Algorithm: 6 `ML-DSA.KeyGen_internal()` on page 15.
     /// Generates a public-private key pair.
     ///
     /// **Input**: `xi` a seed. <br>
     /// **Output**: Public key, `pk ∈ B^{32+32·k·(bitlen(q−1)−d)}`, and
     ///             private key, `sk ∈ B^{32+32+64+32·((ℓ+k)·bitlen(2·η)+d·k)}`
-    ///
+    #[doc(hidden)]
     fn key_gen_internal(xi: &[u8; 32]) -> (Self::PublicKey, Self::PrivateKey);
     /// # Algorithm 7: ML-DSA.Sign_internal(𝑠𝑘, 𝑀 ′ , 𝑟𝑛𝑑) on page 25, from step 7 on.
     /// Deterministic algorithm to generate a signature for a formatted message 𝑀 ′, given its
@@ -337,16 +353,18 @@ pub trait ParameterSet {
     /// **Output**: Signature 𝜎 ∈ 𝔹^{𝜆/4+ℓ⋅32⋅(1+bitlen(𝛾1−1))+𝜔+𝑘}.
     ///
     /// # Errors
-    /// Returns an error after the FIPS 204 Appendix C limit of 814 rejected attempts.
+    /// Returns [`Error::TooManyAttempts`] after the FIPS 204 Appendix C limit of 814 rejected
+    /// attempts.
     // Note the caller assembles M' and passes the message representative µ,
     // so that pure, pre-hash, internal and external-µ signing all share this function.
     // Further, a deserialized private key struct has a variety of pre-computed
     // elements ready-to-go.
+    #[doc(hidden)]
     fn sign_internal(
         esk: &Self::PrivateKey,
         mu: &[u8; 64],
         rnd: &[u8; 32],
-    ) -> Result<Self::Signature, &'static str>;
+    ) -> Result<Self::Signature, Error>;
     /// # Algorithm 8: ML-DSA.Verify_internal(𝑝𝑘, 𝑀′, 𝜎) on page 27, from step 8 on.
     /// Internal function to verify a signature 𝜎 for a formatted message 𝑀′, given its message
     /// representative `mu = H(BytesToBits(tr)||M', 64)`.
@@ -358,29 +376,48 @@ pub trait ParameterSet {
     // so that pure, pre-hash, internal and external-µ verification all share this function.
     // Further, a deserialized public key struct has a variety of pre-computed
     // elements ready-to-go.
+    #[doc(hidden)]
     fn verify_internal(epk: &Self::PublicKey, mu: &[u8; 64], sig: &Self::Signature) -> bool;
     /// The `tr` value cached in the private key (the hash of the public key), needed to form
     /// the message representative µ in `Signer`.
+    #[doc(hidden)]
     fn private_key_tr(sk: &Self::PrivateKey) -> &[u8; 64];
     /// The `tr` value cached in the public key (the hash of the public key), needed to form
     /// the message representative µ in `Verifier`.
+    #[doc(hidden)]
     fn public_key_tr(pk: &Self::PublicKey) -> &[u8; 64];
     /// Expand the private/secret key by pre-calculating some constants used in the signing process.
     ///
     /// # Errors
-    /// Returns an error on malformed private key.
-    fn expand_private(sk: &Self::PrivateKeyEncoded) -> Result<Self::PrivateKey, &'static str>;
-    /// Expand the public key by pre-calculating some constants used in the signing process.
+    /// Returns [`Error::InvalidPrivateKey`] on a malformed private key.
+    #[doc(hidden)]
+    fn expand_private(sk: &Self::PrivateKeyEncoded) -> Result<Self::PrivateKey, Error>;
+    /// Expand the public key by pre-calculating some constants used in the verification process.
     ///
     /// # Errors
-    /// Returns an error on malformed public key.
-    fn expand_public(pk: &Self::PublicKeyEncoded) -> Result<Self::PublicKey, &'static str>;
-    fn public_try_from(v: &[u8]) -> Result<Self::PublicKey, &'static str>;
-    fn private_try_from(v: &[u8]) -> Result<Self::PrivateKey, &'static str>;
+    /// Returns [`Error::InvalidPublicKey`] on a malformed public key.
+    #[doc(hidden)]
+    fn expand_public(pk: &Self::PublicKeyEncoded) -> Result<Self::PublicKey, Error>;
+    #[doc(hidden)]
+    fn public_try_from(v: &[u8]) -> Result<Self::PublicKey, Error>;
+    #[doc(hidden)]
+    fn private_try_from(v: &[u8]) -> Result<Self::PrivateKey, Error>;
     /// Encodes a private key struct into its byte array representation
+    #[doc(hidden)]
     fn encode_private(sk: &Self::PrivateKey) -> Self::PrivateKeyEncoded;
     /// Encodes a public key struct into its byte array representation
+    #[doc(hidden)]
     fn encode_public(pk: &Self::PublicKey) -> Self::PublicKeyEncoded;
     /// Retrieves the public key associated with this private/secret key
+    #[doc(hidden)]
     fn private_to_public_key(sk: &Self::PrivateKey) -> Self::PublicKey;
 }
+
+mod sealed {
+    /// Prevents downstream implementations of [`super::ParameterSet`].
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for crate::MlDsa44ParameterSet {}
+impl sealed::Sealed for crate::MlDsa65ParameterSet {}
+impl sealed::Sealed for crate::MlDsa87ParameterSet {}
