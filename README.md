@@ -138,22 +138,29 @@ assert!(pk.hash_verify(&digest[..], &sig, b"ctx", &pre_hash::SHA2_256));
 
 `pre_hash` contains DER-encoded OIDs for `SHA2_224`, `SHA2_256`, `SHA2_384`, `SHA2_512`,
 `SHA2_512_224`, `SHA2_512_256`, `SHA3_224`, `SHA3_256`, `SHA3_384`, `SHA3_512`, `SHAKE_128` and
-`SHAKE_256`. For these OIDs the digest must be exactly the function's output length (for example
-32 bytes for SHA-256 and SHAKE128, 64 bytes for SHA-512 and SHAKE256); any other DER-encoded OID
-accepts a digest of up to 1024 bytes. Signing returns an error and verification returns `false`
-when the OID or digest length is invalid.
+`SHAKE_256`. Only these OIDs are accepted, and the digest must be exactly the function's full
+output length. FIPS 204 §5.4 also requires at least `2λ` bits of pre-hash strength: the 28-byte
+functions are rejected for all parameter sets, 32-byte functions are allowed only for ML-DSA-44,
+48-byte functions for ML-DSA-44/65, and 64-byte functions for all three. Other OIDs, empty
+digests and wrong lengths are rejected; signing returns an error and verification returns
+`false` when these rules are violated.
+
+> **Behavior change in 2.0.1:** HashML-DSA now rejects any OID outside the 12 approved NIST
+> pre-hash OIDs, empty digests, and digests below the selected parameter set's `2λ`-bit minimum.
+> Previously, an arbitrary DER-like OID could be used with a digest of up to 1024 bytes.
 
 > **Upgrading from 1.x:** the 2.0 HashML-DSA API replaces the old `Ph` enum with the digest +
 > OID form shown above.
 
 ## Security properties
 
-- **Branch-free secret paths within one attempt.** Key generation and signing use masked
+- **Masked arithmetic with explicit rejection leakage.** Key generation and signing use masked
   arithmetic (`neg_mask` with `black_box`, mask-based norms and hints, wrapping arithmetic on
-  secret values) so that secret data does not control branches. The rejection loops in `ExpandS`
-  and `ML-DSA.Sign_internal` may repeat, so the *number of attempts* is not constant; `rho`
-  (stored in the public key) and the random number generator are not treated as secret.
-  Verification operates on public data only.
+  secret values) so that polynomial arithmetic does not introduce data-dependent branches on
+  secret coefficients. The rejection loops in `ExpandS` and `ML-DSA.Sign_internal` may repeat
+  and reveal acceptance or rejection, the failed check stage, and the number of attempts; no
+  complete constant-time guarantee is claimed. `rho` (stored in the public key) and the random
+  number generator are not treated as secret. Verification operates on public data only.
 - **Bounded work on malformed keys.** Signing stops after the FIPS 204 Appendix C limit of 814
   attempts and returns an error. Deserializing a private key rejects `s1` or `s2` coefficients
   outside `[−η, η]`.
@@ -181,19 +188,29 @@ upstream fips204 0.5.1 / 0.5.2; see its CHANGELOG for the full details.
 | NIST ACVP vectors | Key generation, signature generation and signature verification vectors from the NIST ACVP-Server are exercised by `tests/nist_vectors` |
 | C2SP CCTV | Accumulated key-generation and signing tests: 10,000 iterations in release builds and 100 in debug builds (`tests/accumulated.rs`) |
 | Public API contracts | `tests/public_api.rs` covers the main call shapes and lifecycle across parameter sets and supported feature combinations |
-| CI | Formatting, Clippy with `-D warnings`, tests (default features, all features, release, no default features), docs with `-D warnings`, and MSRV 1.85 |
+| CI | Formatting, Clippy with `-D warnings`, tests (default features, all features, release, release with overflow checks, no default features), docs with `-D warnings`, bare-metal `no_std` target check, `cargo-semver-checks` against 2.0.0, and MSRV 1.85 |
 | Memory safety | `#![forbid(unsafe_code)]`, `#![no_std]`, no allocator required; secret material is wiped on drop as described above |
+| Formal verification | **Not performed**; see [Related verification work](#related-verification-work) |
 | Independent audit | **Not performed** |
 | FIPS 140 / CMVP validation | **Not claimed** |
 
+### Related verification work
+
+Anthropic's [crypto-notes 000007](https://github.com/anthropics/crypto-notes/tree/main/notes/000007-verified-ml-dsa)
+gives a Lean security proof for machine-code implementations of FIPS 204 Algorithms 6–8 on
+x86-64 and AArch64. That work explicitly excludes HashML-DSA and verification from μ, has a
+processor-model and key-generation scope, and is not a general-purpose Rust/`no_std` API.
+`fips204_rs` does not claim to inherit that proof; we cite it as a reference for the security
+boundary and side-channel leakage described above.
+
 Known limitations:
 
-- Signing rejection loops may repeat; the *number of attempts* is not constant (see
-  [Security properties](#security-properties)).
+- Polynomial arithmetic is masked, but signing rejection loops reveal acceptance/rejection, the
+  failed check stage, and the number of attempts (see [Security properties](#security-properties)).
 - `SerDes::into_bytes` returns a plain fixed-size array; callers must use `into_zeroizing_bytes`
   or wipe copies themselves.
-- The crate does not provide SIMD acceleration; performance is a figure of merit, not a hardened
-  or formally verified property.
+- The crate does not provide SIMD acceleration or claim formal verification; performance is a
+  figure of merit, not a hardened property.
 
 ## Feature flags and requirements
 
